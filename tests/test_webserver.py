@@ -3275,3 +3275,120 @@ def test_the_basename_rtdose_is_reserved_for_the_export(client, tmp_path, mocker
 
     assert "reserved for the RTDOSE export" in body
     assert studies.list_runs(tmp_path, "mystudy") == []
+
+
+# --- LET (#155) ---
+
+@pytest.mark.parametrize("dlet, tlet, flags", [
+    (False, False, []),
+    (True, False, ["--dlet"]),
+    (False, True, ["--tlet"]),
+    (True, True, ["--dlet", "--tlet"]),
+])
+def test_dicomexport_is_asked_for_the_let_that_was_ticked(mocker, tmp_path, dlet, tlet, flags):
+    from pregdos import webserver
+
+    run = mocker.patch("pregdos.webserver.subprocess.run",
+                       return_value=mocker.Mock(stdout="", stderr=""))
+    (tmp_path / "topas_field01.txt").write_text("# topas")
+    params = _conversion_params(tmp_path)
+    params.dlet, params.tlet = dlet, tlet
+    webserver.run_conversion(params, [])
+    cmd = run.call_args[0][0]
+
+    assert [arg for arg in cmd if arg in ("--dlet", "--tlet")] == flags
+    assert cmd[-2:] == ["../dicom", "topas"]          # the positional arguments stay last
+
+
+@pytest.mark.parametrize("ticked", [{"score_dlet": "1"}, {"score_tlet": "1"}])
+def test_let_without_the_in_field_dose_is_refused(client, tmp_path, mocker, ticked):
+    """The LET scorers sit in the in-field block that unticking the dose removes, and the plan
+    dLET is weighted by the fields' dose cubes."""
+    run = mocker.patch("pregdos.webserver.subprocess.run", side_effect=_fake_dicomexport)
+    form = _study_with_structures(tmp_path)
+    form.pop("keep_infield", None)
+    form.update({"score_neutron": "CTV", **ticked})     # a structure, so something is scored
+
+    body = client.post("/convert", data=form, follow_redirects=True).data.decode()
+
+    assert "LET needs the in-field dose scorer" in body
+    assert studies.list_runs(tmp_path, "mystudy") == []
+    assert not [c for c in run.call_args_list if "--list-config" not in c[0][0]]
+    # The refused choice is shown, not quietly reset.
+    name = next(iter(ticked))
+    assert f'name="{name}" value="1" checked' in body
+
+
+def test_let_with_the_in_field_dose_is_passed_to_dicomexport(client, tmp_path, mocker):
+    run = mocker.patch("pregdos.webserver.subprocess.run", side_effect=_fake_dicomexport)
+    form = _convert_form(tmp_path, {"score_dlet": "1", "score_tlet": "1"})
+
+    resp = client.post("/convert", data=form, follow_redirects=True)
+
+    assert resp.status_code == 200
+    assert len(studies.list_runs(tmp_path, "mystudy")) == 1
+    (cmd,) = [c[0][0] for c in run.call_args_list if "--list-config" not in c[0][0]]
+    assert "--dlet" in cmd and "--tlet" in cmd
+
+
+def test_the_setup_page_offers_let_with_its_mask_threshold(client, tmp_path, write_config):
+    write_config("[export]\nlet_dose_threshold = 0.05\n")
+    _make_study(tmp_path)
+    from pregdos import webserver
+    with webserver.app.test_request_context():
+        body = webserver._setup_page(tmp_path, "mystudy", "beam.csv", "material.txt")
+
+    assert 'name="score_dlet" value="1" >' in body
+    assert 'name="score_tlet" value="1" >' in body
+    assert "below\n        5 % of its maximum" in body
+    # Offered only while the in-field dose is ticked: the script disables the fieldset holding
+    # them, and a disabled fieldset's checkboxes are not submitted.
+    fieldset = body[body.index('<fieldset class="form-row dependent-options" id="let-options">'):]
+    assert fieldset.index('name="score_dlet"') < fieldset.index("</fieldset>")
+    assert fieldset.index('name="score_tlet"') < fieldset.index("</fieldset>")
+    assert "options.disabled = !dose.checked" in body
+
+
+@pytest.mark.parametrize("basename", ["rtdose_dlet", "RTDOSE_x"])
+def test_every_basename_starting_rtdose_is_reserved(client, tmp_path, mocker, basename):
+    """The LET exports are rtdose_dlet_field<nn>.dcm, the dose cubes of the basename rtdose_dlet."""
+    mocker.patch("pregdos.webserver.subprocess.run", side_effect=_fake_dicomexport)
+    form = _study_with_structures(tmp_path)
+    form.update({"output_basename": basename})
+
+    body = client.post("/convert", data=form, follow_redirects=True).data.decode()
+
+    assert "reserved for the RTDOSE export" in body
+    assert studies.list_runs(tmp_path, "mystudy") == []
+
+
+def test_the_results_page_says_the_export_holds_let_in_kev_per_um(client, tmp_path):
+    run_id, run_dir = _dose_only_run(tmp_path)
+    topas_input = run_dir / _REAL_TOPAS.name
+    topas_input.write_text(topas_input.read_text() + '\ns:Sc/LETd/Quantity = "ProtonLET"\n')
+    (run_dir / f"{topas_input.stem}_LETd.dcm").write_bytes(b"cube")
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "It also holds dLET as plans of their own: per field and for the plan." in body
+    assert "LET plans hold keV/µm, although Eclipse shows them as Gy" in body
+
+
+def test_the_results_page_of_a_run_without_let_does_not_mention_it(client, tmp_path):
+    run_id, _ = _dose_only_run(tmp_path)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "keV/µm" not in body
+
+
+def test_a_run_short_a_let_cube_says_so_instead_of_offering_the_export(client, tmp_path):
+    run_id, run_dir = _dose_only_run(tmp_path)
+    topas_input = run_dir / _REAL_TOPAS.name
+    topas_input.write_text(topas_input.read_text() + '\ns:Sc/LETd/Quantity = "ProtonLET"\n')
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "The dose export is unavailable for this run" in body
+    assert "dLET for field(s) 1" in body
+    assert f"/studies/alpha/{run_id}/rtdose" not in body

@@ -605,6 +605,16 @@ def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str
         return "", ""
 
 
+def _first_field(topas_files: List[str]) -> Optional[str]:
+    """The first field input among the files to submit, never the mask pre-pass.
+
+    The run's provenance is read from it.  The pre-pass is submitted first when structures are
+    scored, and it carries the pasted material table but not dicomexport's header, so reading
+    the record from it left every such run without one (#161).
+    """
+    return next((f for f in topas_files if Path(f).name != structure_metrics.MASK_PREPASS_FILE), None)
+
+
 def submit_run(run_dir: str | os.PathLike, topas_files: List[str]) -> RunInfo:
     """Execute every field of a conversion, in the directory it was generated in.
 
@@ -615,8 +625,9 @@ def submit_run(run_dir: str | os.PathLike, topas_files: List[str]) -> RunInfo:
     run_dir = Path(run_dir)
     backend = select_backend()
     info = RunInfo(backend=backend, submitted=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    info.material_table, info.material_table_sha256 = _material_table_identity(run_dir, topas_files)
-    info.conversion = provenance.of_field(run_dir / topas_files[0]) if topas_files else None
+    first = _first_field(topas_files)
+    info.material_table, info.material_table_sha256 = _material_table_identity(run_dir, [first] if first else [])
+    info.conversion = provenance.of_field(run_dir / first) if first else None
 
     # Do this here rather than at conversion time: the thread count has to match the CPUs
     # this run is about to be given, and `cpus_per_task` can change between converting a

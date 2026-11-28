@@ -26,6 +26,10 @@ For a run with N fields this writes **N+1** files: one ``BEAM`` dose per field, 
 ``PLAN`` dose -- the latter being what clinical staff actually review for QA.  The same doses
 go into the Eclipse import bundle, one folder per Eclipse plan (:func:`postprocess`, #158).
 
+A run that scored LET (dicomexport ``--dlet`` / ``--tlet``) also gets each field's LET and the
+plan dLET, the same way (:data:`LET_KINDS`, #155): keV/um stored in an RTDOSE that says Gy,
+with none of the dose's scaling, and masked where the dose is low.
+
 **These files carry Gy(RBE), not physical dose.**  A clinical proton RTDOSE holds
 ``Gy(RBE) = physical x 1.1`` while still declaring ``DoseType = PHYSICAL`` -- the long-standing
 TPS convention.  Exporting true physical dose would display ~9% below the clinical plan purely
@@ -38,17 +42,20 @@ from __future__ import annotations
 
 import copy
 import io
+import re
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pydicom
 from pydicom.dataset import Dataset
 from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian, generate_uid
 
-from . import portable, results
+from . import config, portable, results
+from .textio import read_text_lenient
 
 # The in-field cube is named like the input it came from: ``<basename>_field<nn>.dcm`` for
 # ``<basename>_field<nn>.txt`` (results.field_inputs), the basename being ``topas`` unless the
@@ -92,6 +99,47 @@ PLAN_ID_MAX = 13
 #: description, so it names no single dose; each dose says which it is in its DoseComment
 #: (:func:`_dose_comment`).
 DOSE_SERIES_DESCRIPTION = "PregDos TOPAS doses"
+#: The SeriesDescription of the LET exports: Eclipse lists them as doses and shows "Gy", so
+#: the description has to say otherwise wherever the series is listed.
+LET_SERIES_DESCRIPTION = "PregDos TOPAS LET in keV/um - not dose"
+
+
+@dataclass(frozen=True)
+class LetKind:
+    """One LET quantity dicomexport >= 2.1 can score next to the dose (``--dlet``, ``--tlet``).
+
+    TOPAS writes it as ``<field input stem>_<scorer>.dcm`` on the dose grid: protons only,
+    mass LET in the voxel's own material, in MeV/mm/(g/cm3) -- keV/um at density 1.  The
+    export stores those values as they are in an RTDOSE that says Gy, which is how Eclipse
+    will load them (#155): no RBE, no plan scaling, since LET scales with neither.
+    """
+
+    #: The TOPAS scorer dicomexport writes, ``Sc/LETd``, and the end of its cube's name.
+    scorer: str
+    #: How the export names it, ``dLET``: in folders, Plan IDs, comments and the README.
+    label: str
+    #: The loose files, ``rtdose_dlet_field01.dcm``; under the reserved ``rtdose`` basename.
+    loose_prefix: str
+    #: The folder prefix of one field's plan in the bundle, ``4_dLET_F``.
+    field_folder_prefix: str
+    #: The Plan ID tag of one field's plan, completed by its BeamNumber.
+    field_tag: str
+    #: The plan's LET, or None where the fields' LET cannot be combined from what is scored.
+    plan_name: Optional[str] = None
+    plan_folder: Optional[str] = None
+    plan_tag: Optional[str] = None
+
+
+#: The LET exports, in bundle order after the dose's ``1_`` and ``2_`` folders.  The numbers
+#: are fixed, so a folder's name does not depend on which LET a run asked for.
+#:
+#: Plan dLET is the dose-weighted mean of the fields' dLET (:func:`_write_doses`).  There is no
+#: plan tLET: it weights by proton fluence, which is not scored (#155).
+LET_KINDS = (
+    LetKind("LETd", "dLET", "rtdose_dlet_field", "4_dLET_F", "MCdLETF",
+            plan_name="rtdose_dlet_plan.dcm", plan_folder="3_dLET_plan", plan_tag="MCdLET"),
+    LetKind("LETt", "tLET", "rtdose_tlet_field", "5_tLET_F", "MCtLETF"),
+)
 
 
 #: The most of the study name the bundle's name carries.  Study names have no length cap of
@@ -155,6 +203,11 @@ def _plan_name(what: str, eclipse_id: str, run_id: str) -> str:
 def _dose_comment(what: str) -> str:
     """``PregDos/TOPAS field 1: Gy(RBE)=physical x1.1, whole course``, within LO's 64 characters."""
     return f"PregDos/TOPAS {what}: Gy(RBE)=physical x1.1, whole course"[:64]
+
+
+def _let_comment(what: str, kind: LetKind) -> str:
+    """``PregDos/TOPAS field 12 dLET: keV/um shown as Gy, not dose``, within LO's 64."""
+    return f"PregDos/TOPAS {what} {kind.label}: keV/um shown as Gy, not dose"[:64]
 
 #: Constant proton RBE.  Applied *only* on the way out to a TPS, so the cube overlays the
 #: clinical plan (which is Gy(RBE)).  PregDos itself never reports RBE-weighted dose.
@@ -287,6 +340,56 @@ def missing_field_cubes(run_dir: str | Path) -> list[int]:
     return sorted(expected - {number for number, _ in field_cubes(run_dir)})
 
 
+def _let_requested(topas_input: Path) -> List[LetKind]:
+    """The LET a field's TOPAS input scores: its ``Sc/LETd`` / ``Sc/LETt`` scorers (#155).
+
+    The input is the record of what was asked, as it is of which fields there are
+    (:func:`missing_field_cubes`): a cube that is absent then reads as missing, not as never
+    requested.  Only dicomexport writes these scorers: PregDos's own are named after the
+    quantity and the structure.
+    """
+    text = read_text_lenient(topas_input)
+    return [kind for kind in LET_KINDS
+            if re.search(rf"^\s*s:Sc/{kind.scorer}/Quantity\s*=", text, re.MULTILINE)]
+
+
+def let_requested(run_dir: str | Path) -> List[LetKind]:
+    """The LET any field of the run scores, in :data:`LET_KINDS` order."""
+    wanted = {kind for topas_input in results.field_inputs(run_dir).values()
+              for kind in _let_requested(topas_input)}
+    return [kind for kind in LET_KINDS if kind in wanted]
+
+
+def _let_cube(topas_input: Path, kind: LetKind) -> Path:
+    """``topas_field01_LETd.dcm`` for ``topas_field01.txt``: dicomexport names the LET
+    scorer's output after the dose cube's."""
+    return topas_input.with_name(f"{topas_input.stem}_{kind.scorer}.dcm")
+
+
+def let_cubes(run_dir: str | Path) -> Dict[LetKind, List[Tuple[int, Path]]]:
+    """``{LetKind: [(field_number, cube_path), ...]}`` for the LET each field asked for.
+
+    Raises :class:`RTDoseError` when a field asked for a LET and has no cube: the export of a
+    plan dLET short of a field would be as wrong as a plan dose short of one.
+    """
+    found: Dict[LetKind, List[Tuple[int, Path]]] = {}
+    missing: Dict[LetKind, List[int]] = {}
+    for number, topas_input in sorted(results.field_inputs(run_dir).items()):
+        for kind in _let_requested(topas_input):
+            cube = _let_cube(topas_input, kind)
+            if cube.is_file():
+                found.setdefault(kind, []).append((number, cube))
+            else:
+                missing.setdefault(kind, []).append(number)
+    if missing:
+        what = "; ".join(f"{kind.label} for field(s) {', '.join(map(str, numbers))}"
+                         for kind, numbers in missing.items())
+        raise RTDoseError(
+            f"no LET cube ({what}), though the run asked for it, so the LET export would be "
+            f"incomplete. Rerun the run before exporting.")
+    return found
+
+
 def _plan_scale(run_dir: Path, field_number: int) -> float:
     """Factor converting a field's scored dose into the dose the plan delivers per fraction."""
     topas_input = results.field_inputs(run_dir).get(field_number)
@@ -350,7 +453,8 @@ def _encode(ds: Dataset, dose_gy: np.ndarray) -> None:
 
 
 def _derive(template: Dataset, series_uid: str, summation: str, what: str,
-            plan: Dataset, beam_number: Optional[int] = None, preserve_identity: bool = False) -> Dataset:
+            plan: Dataset, beam_number: Optional[int] = None, preserve_identity: bool = False,
+            comment: Optional[str] = None, description: str = DOSE_SERIES_DESCRIPTION) -> Dataset:
     """Copy the clinical RTDOSE and re-identify it as *our* dose, keeping its plan reference.
 
     The ``ReferencedRTPlanSequence`` is inherited, so the dose points at exactly the plan the
@@ -358,8 +462,9 @@ def _derive(template: Dataset, series_uid: str, summation: str, what: str,
     dose names its own beam, whichever dose it was built from, and any other dose names none.
     A PLAN dose built from Eclipse's field-1 dose would otherwise still claim to be beam 1.
 
-    ``what`` ("field 1", "plan") goes into the DoseComment.  A dose that keeps Eclipse's
-    identity keeps its description and comment too.
+    ``what`` ("field 1", "plan") goes into the DoseComment, unless ``comment`` gives the whole
+    of it, as a LET export does along with its own ``description``.  A dose that keeps
+    Eclipse's identity keeps its description and comment too.
     """
     ds = copy.deepcopy(template)
     # Eclipse's DVHs describe Eclipse's dose, not this one.  Eclipse ignores DVHs on import
@@ -399,8 +504,8 @@ def _derive(template: Dataset, series_uid: str, summation: str, what: str,
     ds.is_little_endian = True
     ds.is_implicit_VR = transfer_syntax == ImplicitVRLittleEndian
     if not preserve_identity:
-        ds.SeriesDescription = DOSE_SERIES_DESCRIPTION
-        ds.DoseComment = _dose_comment(what)
+        ds.SeriesDescription = description
+        ds.DoseComment = comment or _dose_comment(what)
     return ds
 
 
@@ -433,18 +538,20 @@ def plan_copy(plan: Dataset, tag: str, what: str, run_id: str) -> Dataset:
     return ds
 
 
-def _for_plan_copy(ds: Dataset, copy_of_plan: Dataset, series_uid: str, what: str) -> Dataset:
+def _for_plan_copy(ds: Dataset, copy_of_plan: Dataset, series_uid: str, comment: str,
+                   description: str) -> Dataset:
     """Turn an exported dose into the bundle's: a new object referencing the plan copy.
 
     Mutates ``ds`` -- it has been written as a loose file already -- rather than copying a
-    cube of tens of MB.
+    cube of tens of MB.  The description and comment are set again, since a loose plan dose
+    that kept Eclipse's identity has Eclipse's.
     """
     ds.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID = copy_of_plan.SOPInstanceUID
     ds.SOPInstanceUID = generate_uid()
     ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
     ds.SeriesInstanceUID = series_uid
-    ds.SeriesDescription = DOSE_SERIES_DESCRIPTION
-    ds.DoseComment = _dose_comment(what)
+    ds.SeriesDescription = description
+    ds.DoseComment = comment
     return ds
 
 
@@ -462,16 +569,21 @@ class _Bundle:
         #: ``(folder, Plan ID, what it holds)`` per folder, for the README.
         self.rows: List[Tuple[str, str, str]] = []
 
-    def add_plan(self, folder: str, tag: str, what: str, holds: str, name: str, ds: Dataset) -> None:
+    def add_plan(self, folder: str, tag: str, what: str, holds: str, name: str, ds: Dataset,
+                 let: Optional[LetKind] = None) -> None:
         """One folder: a new copy of the plan, and ``ds`` referencing it.
 
         Each folder's dose is a series of its own: in Eclipse every folder is its own plan.
         ``what`` ("plan", "field 1") goes into the DoseComment and the plan name, ``holds``
-        into the README.
+        into the README.  ``let`` marks a LET export, not a dose.
         """
-        copy_of_plan = plan_copy(self.plan, tag, f"{what} dose", self.run_id)
+        if let is None:
+            plan_what, comment, description = f"{what} dose", _dose_comment(what), DOSE_SERIES_DESCRIPTION
+        else:
+            plan_what, comment, description = f"{what} {let.label}", _let_comment(what, let), LET_SERIES_DESCRIPTION
+        copy_of_plan = plan_copy(self.plan, tag, plan_what, self.run_id)
         self._write(f"{folder}/{PLAN_COPY_NAME}", copy_of_plan)
-        self._write(f"{folder}/{name}", _for_plan_copy(ds, copy_of_plan, generate_uid(), what))
+        self._write(f"{folder}/{name}", _for_plan_copy(ds, copy_of_plan, generate_uid(), comment, description))
         self.rows.append((folder, str(copy_of_plan.RTPlanLabel), holds))
 
     def add_readme(self, text: str) -> None:
@@ -485,7 +597,7 @@ class _Bundle:
 
 
 def _readme(run_dir: Path, plan: Dataset, fields: int, fractions: int,
-            rows: List[Tuple[str, str, str]]) -> str:
+            rows: List[Tuple[str, str, str]], lets: Sequence[LetKind] = (), threshold: float = 0.0) -> str:
     """What the bundle holds and how to import it, for whoever unpacks it."""
     width = max(len(folder) for folder, _, _ in rows)
     table = "\n".join(f"  {folder:<{width}}  {label:<{PLAN_ID_MAX}}  {holds}" for folder, label, holds in rows)
@@ -507,7 +619,7 @@ plan (unapproved, with new UIDs), and its dose references that copy.
 
 MC = Monte Carlo (TOPAS).  Doses are Gy(RBE) = physical dose x {PROTON_RBE}, for the
 whole course.
-
+{_readme_let(lets, threshold)}
 Plan IDs are at most {PLAN_ID_MAX} characters, because Eclipse reserves the rest for a
 running number.  To make room for the tag, the end of the Eclipse Plan ID is
 cut; the plan name carries the full Plan ID and the run.
@@ -515,6 +627,33 @@ cut; the plan name carries the full Plan ID and the run.
 Before importing a new run of the same plan, delete the previous plans with
 these Plan IDs in Eclipse.
 """
+
+
+def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
+    """The README's paragraph on the LET plans, or nothing when the run has none."""
+    if not lets:
+        return ""
+    labels = " and ".join(kind.label for kind in lets)
+    text = f"""
+The {labels} plans hold LET in keV/um, although Eclipse shows the
+values as Gy.  They are not doses: no RBE, no fractions.  TOPAS scores the LET
+of protons only, as mass LET in each voxel's own material, not in water.
+"""
+    if threshold > 0:
+        text += f"""LET is set to 0 where the dose is below {threshold * 100:g}% of its maximum: a field's
+LET by that field's dose, the plan dLET by the plan dose.
+"""
+    else:
+        text += """LET is not masked, so it is noise where little dose is deposited.
+"""
+    if any(kind.plan_name for kind in lets):
+        text += """The plan dLET is the dose-weighted mean of the fields' dLET.
+"""
+    if any(not kind.plan_name for kind in lets):
+        text += """There is no plan tLET: combining the fields' tLET needs the proton fluence,
+which is not scored.
+"""
+    return text
 
 
 def import_identity(run_dir: str | Path) -> Optional[List[dict]]:
@@ -550,9 +689,14 @@ def exported_files(run_dir: str | Path) -> List[Path]:
     """The importable RTDOSE files already generated for this run, in import order."""
     run_dir = Path(run_dir)
     out = sorted(run_dir.glob(f"{FIELD_DOSE_PREFIX}*.dcm"))
-    for name in (PLAN_DOSE_NAME, bundle_name(run_dir)):
-        if (run_dir / name).is_file():
-            out.append(run_dir / name)
+    if (run_dir / PLAN_DOSE_NAME).is_file():
+        out.append(run_dir / PLAN_DOSE_NAME)
+    for kind in LET_KINDS:
+        out += sorted(run_dir.glob(f"{kind.loose_prefix}*.dcm"))
+        if kind.plan_name and (run_dir / kind.plan_name).is_file():
+            out.append(run_dir / kind.plan_name)
+    if (run_dir / bundle_name(run_dir)).is_file():
+        out.append(run_dir / bundle_name(run_dir))
     return out
 
 
@@ -598,9 +742,15 @@ def _overwritten_inputs(run_dir: Path, cubes: list[tuple[int, Path]]) -> list[st
     would then scale those again (Codex review of #132).
     """
     bundle = bundle_name(run_dir)
-    outputs = {f"{FIELD_DOSE_PREFIX}{number:02d}.dcm".lower() for number, _ in cubes}
+    numbers = [number for number, _ in cubes]
+    outputs = {f"{prefix}{number:02d}.dcm".lower()
+               for prefix in (FIELD_DOSE_PREFIX, *(kind.loose_prefix for kind in LET_KINDS))
+               for number in numbers}
     outputs |= {PLAN_DOSE_NAME.lower(), bundle.lower(), (bundle + ".partial").lower()}
-    own = [path.name for _, path in cubes] + [path.name for path in results.field_inputs(run_dir).values()]
+    outputs |= {kind.plan_name.lower() for kind in LET_KINDS if kind.plan_name}
+    inputs = list(results.field_inputs(run_dir).values())
+    own = ([path.name for _, path in cubes] + [path.name for path in inputs]
+           + [_let_cube(path, kind).name for path in inputs for kind in LET_KINDS])
     return sorted({name for name in own if name.lower() in outputs})
 
 
@@ -663,6 +813,16 @@ def postprocess(run_dir: str | Path) -> List[Path]:
             f"field(s) {', '.join(map(str, strays))} have no beam of that BeamNumber in the "
             f"RTPLAN, so their doses cannot reference a beam. Convert the study again.")
 
+    lets = let_cubes(run_dir)
+    for kind, entries in lets.items():
+        # A plan LET of some fields only would describe itself as the plan's, and an export
+        # with the LET of some fields only would look complete.  dicomexport gives every field
+        # the same scorers, so only a field input edited by hand gets here.
+        if {number for number, _ in entries} != {number for number, _ in cubes}:
+            raise RTDoseError(f"only some fields score {kind.label}, so its export would be "
+                              f"incomplete. Convert the study again.")
+    threshold = config.load().export.let_dose_threshold
+
     series_uid = generate_uid()
     written: List[Path] = []
 
@@ -673,8 +833,9 @@ def postprocess(run_dir: str | Path) -> List[Path]:
     try:
         bundle = _Bundle(zf, stem, pydicom.dcmread(plan_path), run_dir.name)
         written += _write_doses(run_dir, cubes, templates, plan, fractions, series_uid,
-                                results.beam_names(plan_path), bundle)
-        bundle.add_readme(_readme(run_dir, plan, len(cubes), fractions, bundle.rows))
+                                results.beam_names(plan_path), bundle, lets, threshold)
+        bundle.add_readme(_readme(run_dir, plan, len(cubes), fractions, bundle.rows,
+                                  [kind for kind in LET_KINDS if kind in lets], threshold))
         zf.close()
         partial_bundle.replace(bundle_path)
     finally:
@@ -686,19 +847,55 @@ def postprocess(run_dir: str | Path) -> List[Path]:
     return written
 
 
+def _read_let(path: Path, dose_cube: Dataset, field_number: int, kind: LetKind) -> np.ndarray:
+    """A TOPAS LET cube in keV/um, on the grid of the field's TOPAS dose cube.
+
+    The whole geometry is compared, not only the shape: the LET is combined with the dose voxel
+    by voxel and exported in the template's geometry, so a cube of the same size placed or
+    spaced differently would be silently moved.
+    """
+    cube = pydicom.dcmread(path)
+    if not _same_grid(cube, dose_cube):
+        raise RTDoseError(f"field {field_number}'s {kind.label} grid is not its dose grid; "
+                          f"the TOPAS scorer must clone the RTDOSE grid")
+    return cube.pixel_array.astype(np.float64) * float(cube.DoseGridScaling)
+
+
+def _mask_low_dose(let: np.ndarray, dose: np.ndarray, threshold: float) -> np.ndarray:
+    """LET set to 0 where ``dose`` is below ``threshold`` of its maximum (``[export]
+    let_dose_threshold``): there, the few protons scored make the LET noise."""
+    if threshold <= 0:
+        return let
+    return np.where(dose >= threshold * float(dose.max()), let, 0.0)
+
+
 def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[Dataset],
                  plan: Dataset, fractions: int, series_uid: str, names: dict,
-                 bundle: _Bundle) -> List[Path]:
+                 bundle: _Bundle, lets: Optional[Dict[LetKind, List[Tuple[int, Path]]]] = None,
+                 threshold: float = 0.0) -> List[Path]:
     """Write each field dose and the plan dose, loose and into the bundle; the loose paths.
 
     The fields' folders and Plan IDs carry the BeamNumber, zero-padded to the widest number
     among the exported fields: ``F1``..``F9``, and ``F01``..``F12`` once a field is numbered 10
     or more.  Setup beams and unexported beams don't widen it.
+
+    ``lets`` adds each field's LET as a plan of its own, the same way (#155), and a plan dLET:
+    ``sum_f D_f dLET_f / sum_f D_f``, voxel by voxel, ``D_f`` the field's dose as exported.  The
+    weights are the plan-scaled doses, because each field's scaling differs; the RBE and the
+    fractions are common to all and cancel.  TOPAS weights a field's dLET by the energy its
+    protons and their electrons deposit, so weighting by the dose of all particles is the
+    approximation here.  Each field's LET is masked by its own dose, the plan's by the plan
+    dose, after combining (:func:`_mask_low_dose`).
     """
+    lets = lets or {}
     written: List[Path] = []
     total: Optional[np.ndarray] = None
     cube: Optional[Dataset] = None
     width = len(str(max(number for number, _ in cubes)))
+    let_paths = {kind: dict(entries) for kind, entries in lets.items()}
+    # The dose-weighted sum, for each LET with a plan export.
+    let_sums: Dict[LetKind, np.ndarray] = {}
+    let_series_uid = generate_uid()
 
     for field_number, cube_path in cubes:
         cube = pydicom.dcmread(cube_path)
@@ -723,8 +920,23 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
         written.append(out)
         n = f"{field_number:0{width}d}"
         name = names.get(field_number)
-        holds = f"dose of field {field_number} (BeamNumber {field_number}" + (f', "{name}")' if name else ")")
-        bundle.add_plan(f"{FIELD_DOSE_FOLDER_PREFIX}{n}", f"{FIELD_DOSE_TAG}{n}", what, holds, out.name, ds)
+        beam = f"field {field_number} (BeamNumber {field_number}" + (f', "{name}")' if name else ")")
+        bundle.add_plan(f"{FIELD_DOSE_FOLDER_PREFIX}{n}", f"{FIELD_DOSE_TAG}{n}", what, f"dose of {beam}",
+                        out.name, ds)
+
+        for kind, by_field in let_paths.items():
+            let = _read_let(by_field[field_number], cube, field_number, kind)
+            if kind.plan_name:
+                weighted = dose * let
+                let_sums[kind] = weighted if kind not in let_sums else let_sums[kind] + weighted
+            ds = _derive(template, let_series_uid, "BEAM", what, plan, beam_number=field_number,
+                         comment=_let_comment(what, kind), description=LET_SERIES_DESCRIPTION)
+            _encode(ds, _mask_low_dose(let, dose, threshold))
+            out = run_dir / f"{kind.loose_prefix}{field_number:02d}.dcm"
+            ds.save_as(out, enforce_file_format=True)
+            written.append(out)
+            bundle.add_plan(f"{kind.field_folder_prefix}{n}", f"{kind.field_tag}{n}", what,
+                            f"{kind.label} of {beam}, keV/um", out.name, ds, let=kind)
 
     # The summed cube: what clinical staff actually review, rather than field-by-field.
     assert total is not None and cube is not None
@@ -736,6 +948,19 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
     written.append(plan_out)
     bundle.add_plan(PLAN_DOSE_FOLDER, PLAN_DOSE_TAG, "plan", "plan dose, the sum of all fields",
                     plan_out.name, ds)
+
+    for kind, weighted in let_sums.items():
+        assert kind.plan_name and kind.plan_folder and kind.plan_tag
+        plan_let = np.divide(weighted, total, out=np.zeros_like(total), where=total > 0)
+        # Never Eclipse's identity, even from its plan dose: this is not that dose.
+        ds = _derive(template, let_series_uid, "PLAN", "plan", plan,
+                     comment=_let_comment("plan", kind), description=LET_SERIES_DESCRIPTION)
+        _encode(ds, _mask_low_dose(plan_let, total, threshold))
+        out = run_dir / kind.plan_name
+        ds.save_as(out, enforce_file_format=True)
+        written.append(out)
+        bundle.add_plan(kind.plan_folder, kind.plan_tag, "plan", f"plan {kind.label}, the dose-weighted "
+                        f"mean of the fields', keV/um", out.name, ds, let=kind)
     # The README lists the plan dose first, as the folders sort.
     bundle.rows.sort()
     return written

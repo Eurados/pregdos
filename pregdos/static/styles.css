@@ -375,6 +375,28 @@ select {
   gap: 8px;
 }
 
+/* A group of options that depends on another, e.g. LET on the in-field dose (#155).  A
+   fieldset, so disabling it disables every control inside; laid out like a .form-row. */
+fieldset.dependent-options {
+  border: 0;
+  margin: 16px 0 0;
+  padding: 0;
+  min-width: 0;
+}
+
+fieldset.dependent-options > legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+fieldset.dependent-options:disabled {
+  opacity: 0.5;
+}
+
+fieldset.dependent-options:disabled .scorer-checkbox-label {
+  cursor: not-allowed;
+}
+
 .scorer-checkbox-label {
   display: flex;
   align-items: flex-start;

@@ -50,6 +50,10 @@ class ConversionParameters:
     single_batch: bool = False
     """Run each field as a single batch: quicker, but with no statistical uncertainty.
     Only matters in sources mode, where a field otherwise runs as ``config.BATCHES``."""
+    dlet: bool = False
+    """Also score dose-averaged LET on the dose grid (dicomexport ``--dlet``, #155)."""
+    tlet: bool = False
+    """Also score track-averaged LET on the dose grid (dicomexport ``--tlet``, #155)."""
     material_overrides: List[Tuple[str, str]] = field(default_factory=list)
     """``(structure, material)`` pairs, passed as ``--material-override`` in this order: where
     structures overlap, TOPAS uses the first (#126).  See :mod:`pregdos.overrides`."""

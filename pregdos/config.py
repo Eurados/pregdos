@@ -197,6 +197,19 @@ class Overrides:
     eclipse_materials: Dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Export:
+    """The RTDOSE export for a TPS.
+
+    ``let_dose_threshold``: LET is set to 0 wherever the dose is below this fraction of its
+    maximum (#155).  Few protons reach such a voxel, and single steps there give LET values of
+    up to ~100 keV/um that are noise, not LET.  Each field's LET is masked by that field's own
+    dose, the plan's by the plan dose.  0 keeps every voxel.
+    """
+
+    let_dose_threshold: float = 0.02
+
+
 #: Batches per field in sources mode, unless the user asks for a single batch (no
 #: uncertainty).  Not a setting: 10 gives the batch-means uncertainty 9 degrees of freedom.
 BATCHES = 10
@@ -211,13 +224,14 @@ class Config:
     network: Network = field(default_factory=Network)
     conversion: Conversion = field(default_factory=Conversion)
     overrides: Overrides = field(default_factory=Overrides)
+    export: Export = field(default_factory=Export)
 
 
 # The whole schema.  Both the validator and the anti-drift test derive from this, so adding a
 # section is a one-line change here plus a dataclass.
 _SECTIONS: Dict[str, type] = {
     "paths": Paths, "scheduler": Scheduler, "server": Server, "auth": Auth, "network": Network,
-    "conversion": Conversion, "overrides": Overrides,
+    "conversion": Conversion, "overrides": Overrides, "export": Export,
 }
 
 # Set by `pregdos-web --config PATH`.  Beats $PREGDOS_CONFIG: the flag is the more explicit,
@@ -369,6 +383,11 @@ def _validate_values(cfg: Config, sources: List[Path]) -> None:
             f"{where}: [conversion] spot_mode: {cfg.conversion.spot_mode!r} is not one of "
             f"{', '.join(repr(m) for m in SPOT_MODES)}"
             f"{_did_you_mean(cfg.conversion.spot_mode, SPOT_MODES)}"
+        )
+    if not 0 <= cfg.export.let_dose_threshold < 1:
+        raise ConfigError(
+            f"{where}: [export] let_dose_threshold: {cfg.export.let_dose_threshold} is not a "
+            f"fraction of the maximum dose from 0 up to, but not including, 1 (e.g. 0.02 for 2 %)"
         )
     # dicomexport runs with the run directory as its cwd, so a relative path would name a
     # different, nonexistent directory for every run.

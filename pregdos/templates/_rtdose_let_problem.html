@@ -1,0 +1,5 @@
+{# The run asked for LET and a field lacks its cube (#155).  rtdose.postprocess refuses the whole
+   export then, so say why here rather than offering a button that cannot work. #}
+<div class="hint-box">
+  ⚠ <strong>The dose export is unavailable for this run:</strong> {{ let_problem }}
+</div>
