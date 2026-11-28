@@ -1564,7 +1564,7 @@ def _render_results(run_dir: Path, study: str, run_id: str, status: str):
         # A completed run can still be short a cube; the export would then sum what is there and
         # call it the whole course.  Say so next to the button, not only at download time.
         missing_cubes=rtdose.missing_field_cubes(run_dir) if can_export_dose else [],
-        dose_bundle_name=rtdose.IMPORT_BUNDLE_NAME,
+        dose_bundle_name=rtdose.bundle_name(run_dir),
         # The UIDs are minted when the export is built, which happens on first download and
         # not here -- rewriting six 11M-voxel grids on a page render would stall it.  So they
         # are shown once they exist, and the page says so in the meantime.
@@ -1712,7 +1712,8 @@ def _clear_run_outputs(run_dir: Path) -> None:
         elif (
             path.suffix in (".log", ".csv", ".dcm")
             or path.name.endswith(".exit_code")
-            or (path.suffix == ".zip" and path.name.startswith("rtdose_"))
+            or (path.suffix == ".zip" and path.name.startswith("rtdose_"))      # former bundles
+            or path.name == rtdose.bundle_name(run_dir)
         ):
             path.unlink(missing_ok=True)
         elif path.name.startswith("structure_mask_") and path.suffix in (".bin", ".binheader"):
@@ -2061,14 +2062,22 @@ def download_rtdose_bundle(study, run_id):
     for warning in warnings:
         flash(f"Could not build the RTDOSE export: {warning}")
 
-    if not (run_dir / rtdose.IMPORT_BUNDLE_NAME).is_file():
+    # `<study>__<run id>_rtdose.zip`, on disk as downloaded: the Eclipse users tell bundles apart
+    # by it, and the zip unpacks to a folder of the same name (#156, #158).
+    bundle = rtdose.bundle_name(run_dir)
+    if not (run_dir / bundle).is_file():
         if not warnings:
             flash("This run has no in-field dose cube to export. Re-convert with the in-field "
                   "dose scorer enabled.")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
 
     audit.event("download.rtdose", study=study, run=run_id)
-    return send_from_directory(str(run_dir), rtdose.IMPORT_BUNDLE_NAME, as_attachment=True)
+    response = send_from_directory(str(run_dir), bundle, as_attachment=True)
+    # Patient DICOM -- match the CSV/PDF endpoints and keep it out of shared caches.
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
 
 
 def main(argv: list[str] | None = None):

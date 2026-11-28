@@ -110,8 +110,9 @@
       <li><strong>CSV</strong>: raw numeric results, provenance, histories, and normalization audit fields.</li>
       <li><strong>PDF</strong>: formatted dose report for review and archiving.</li>
       {% if can_export_dose %}
-        <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — a copy
-          of the RTPLAN and the dose of each field and of the plan, in Gy(RBE) for the whole course.</li>
+        <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — one
+          folder per plan to import: the plan dose, and each field's dose as a plan of its own, in
+          Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.</li>
       {% endif %}
     </ul>
   {% elif status in ('running', 'queued') %}
@@ -160,18 +161,24 @@
       </div>
     </div>
     <ul class="download-notes">
-      <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — a copy
-        of the RTPLAN and the dose of each field and of the plan, in Gy(RBE) for the whole course.</li>
+      <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — one
+        folder per plan to import: the plan dose, and each field's dose as a plan of its own, in
+        Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.</li>
       {% if dose_only %}
         <li>No CSV or PDF report: both summarise structure scorers, and this run has none.</li>
       {% endif %}
     </ul>
     {% if dose_identity %}
       <div class="hint-box">
-        The import creates plan <code>{{ dose_identity.plan_label }}</code>
-        (SOPInstanceUID <code>{{ dose_identity.plan_uid }}</code>), unapproved, with its doses in
-        series <code>{{ dose_identity.series_uid }}</code>. The separate <code>rtdose_*.dcm</code>
-        files in the file list reference the clinical plan, for Import Dosegrid.
+        The import creates these plans, each unapproved:
+        <ul>
+          {% for p in dose_identity %}
+            <li><code>{{ p.plan_label }}</code> from <code>{{ p.folder }}/</code>
+              (SOPInstanceUID <code>{{ p.plan_uid }}</code>)</li>
+          {% endfor %}
+        </ul>
+        The separate <code>rtdose_*.dcm</code> files in the file list reference the clinical
+        plan, for Import Dosegrid.
       </div>
     {% else %}
       <p class="hint">The export is built the first time it is downloaded; the plan and UIDs

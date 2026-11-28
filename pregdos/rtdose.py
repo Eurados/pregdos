@@ -23,7 +23,8 @@ disagree with us about it.  Only the identity of the new object (SOP/Series UID)
 itself are ours.
 
 For a run with N fields this writes **N+1** files: one ``BEAM`` dose per field, plus the summed
-``PLAN`` dose -- the latter being what clinical staff actually review for QA.
+``PLAN`` dose -- the latter being what clinical staff actually review for QA.  The same doses
+go into the Eclipse import bundle, one folder per Eclipse plan (:func:`postprocess`, #158).
 
 **These files carry Gy(RBE), not physical dose.**  A clinical proton RTDOSE holds
 ``Gy(RBE) = physical x 1.1`` while still declaring ``DoseType = PHYSICAL`` -- the long-standing
@@ -58,21 +59,97 @@ from . import portable, results
 
 FIELD_DOSE_PREFIX = "rtdose_field"
 PLAN_DOSE_NAME = "rtdose_plan.dcm"
-IMPORT_BUNDLE_NAME = "rtdose_eclipse_import.zip"
-#: The bundle's name before #125, when it held the original RTPLAN and the plan dose only.
-_OLD_BUNDLE_NAME = "rtdose_plan_eclipse_import.zip"
+#: Ends the bundle's name, ``<study>__<run id>_rtdose.zip`` (:func:`bundle_name`).
+BUNDLE_SUFFIX = "_rtdose"
+#: Bundle names of earlier PregDos versions: the flat bundle of #125, and before it the one
+#: holding the original RTPLAN and the plan dose only.  Deleted when the export is rebuilt.
+_FORMER_BUNDLE_NAMES = ("rtdose_eclipse_import.zip", "rtdose_plan_eclipse_import.zip")
 #: Serialises the export of one run (:func:`ensure_dose_export`); ``portable.lock_file`` adds
 #: ``.lock``.  A dot-file, so the run's file list does not show it.
 EXPORT_LOCK_NAME = ".rtdose_export"
-#: The RTPLAN copy inside the bundle, which every dose in it references.
-PLAN_COPY_NAME = "rtplan_pregdos.dcm"
-#: Appended to the copy's Plan ID (``RTPlanLabel``, at most 16 characters), so Eclipse does not
-#: take it for the clinical plan.
-PLAN_LABEL_SUFFIX = "_MC"
-#: The SeriesDescription of every dose PregDos makes.  One series holds the field doses and
-#: the plan dose, and a TPS shows the series by one description, so it names none of them;
-#: each dose says which it is in its DoseComment (:func:`_dose_comment`).
+
+# The bundle's layout (#158).  Eclipse's DICOM Import drops field doses that come with a plan
+# dose for the same plan, and refuses field doses for a plan that already has a plan dose.  So
+# each folder is one Eclipse plan: its own copy of the RTPLAN (:func:`plan_copy`) and the doses
+# referencing that copy.  The plan dose is one plan; each field's dose is a plan of its own.
+#: The RTPLAN copy in every folder.
+PLAN_COPY_NAME = "rtplan.dcm"
+README_NAME = "README.txt"
+PLAN_DOSE_FOLDER = "1_dose_plan"
+#: A field's folder is this and its number, ``2_dose_F1``: one folder per plan, every one at
+#: the top so each is a click away, the shared ``2_`` grouping them after the plan dose.
+FIELD_DOSE_FOLDER_PREFIX = "2_dose_F"
+#: Plan ID tags, appended as ``<Eclipse Plan ID>_<tag>`` (:func:`plan_id`).  ``MC`` for Monte
+#: Carlo, so the copy is not taken for the Eclipse plan; ``F<n>`` is the field's BeamNumber.
+PLAN_DOSE_TAG = "MCDose"
+FIELD_DOSE_TAG = "MCDoseF"
+#: The longest Plan ID PregDos writes.  DICOM allows 16 characters (``RTPlanLabel`` is SH),
+#: and Eclipse's DICOM Import accepts 16, but Eclipse reserves the last 3 for a running number
+#: of its own: the first time the plan is edited, it cuts the ID to 13.  A tag cut off there
+#: would leave plans that cannot be told apart, so every Plan ID stays within 13.
+PLAN_ID_MAX = 13
+#: The SeriesDescription of every dose PregDos makes.  A TPS shows a series by one
+#: description, so it names no single dose; each dose says which it is in its DoseComment
+#: (:func:`_dose_comment`).
 DOSE_SERIES_DESCRIPTION = "PregDos TOPAS doses"
+
+
+#: The most of the study name the bundle's name carries.  Study names have no length cap of
+#: their own, and the bundle's name has to fit a file system's 255 bytes -- with ``.zip.partial``
+#: while it is written -- and, unpacked twice over (``<stem>/<stem>/2_dose_F1/...``), Windows'
+#: 260-character paths.  64 leaves the whole name near 110 characters.
+BUNDLE_STUDY_MAX = 64
+
+
+def bundle_stem(run_dir: str | Path) -> str:
+    """``<study>__<run id>_rtdose``: the bundle's name without ``.zip``, and its one folder.
+
+    The Eclipse users tell bundles apart by this name, so the zip and the folder it unpacks to
+    carry the same one.  It follows the scheme of the run's other downloads
+    (``webserver._download_name``), except that a study name longer than
+    :data:`BUNDLE_STUDY_MAX` is cut.  The study and run names are safe file names already, and
+    ASCII: a study name passes ``studies.safe_study_name``, and a run id matches
+    ``studies._RUN_ID_RE``.
+    """
+    run_dir = Path(run_dir)
+    study = run_dir.parent.name
+    if len(study) > BUNDLE_STUDY_MAX:
+        study = study[:BUNDLE_STUDY_MAX].rstrip("_-.") or study[:BUNDLE_STUDY_MAX]
+    return f"{study}__{run_dir.name}{BUNDLE_SUFFIX}"
+
+
+def bundle_name(run_dir: str | Path) -> str:
+    """The bundle's file name, on disk and as downloaded."""
+    return bundle_stem(run_dir) + ".zip"
+
+
+def plan_id(eclipse_id: str, tag: str) -> str:
+    """``<Eclipse Plan ID>_<tag>`` within :data:`PLAN_ID_MAX` characters, the tag kept whole.
+
+    The tag is what tells the plans apart, so the Eclipse Plan ID gives way: its end is cut,
+    and a separator left dangling by the cut goes too: ``AB_CDEF`` with ``MCDoseF12`` leaves
+    room for ``AB_``, giving ``AB_MCDoseF12``.
+    The plan name carries the full Eclipse Plan ID (:func:`_plan_name`).
+    """
+    suffix = "_" + tag
+    room = PLAN_ID_MAX - len(suffix)
+    if room < 1:
+        raise RTDoseError(f"the Plan ID tag {tag!r} leaves no room for the Eclipse Plan ID "
+                          f"within {PLAN_ID_MAX} characters")
+    eclipse_id = eclipse_id or "PLAN"
+    head = eclipse_id[:room]
+    if len(head) < len(eclipse_id):
+        head = head.rstrip("_-. ") or head
+    return head + suffix
+
+
+def _plan_name(what: str, eclipse_id: str, run_id: str) -> str:
+    """``PregDos field 1 dose, SW_PcsV3, run_20261127_234016``: the copy's ``RTPlanName``.
+
+    LO allows 64 characters.  The longest possible ("field 12", a 16-character Eclipse ID, a
+    run id with a same-second suffix) fits, and the cut is only a guard.
+    """
+    return f"PregDos {what}, {eclipse_id}, {run_id}"[:64]
 
 
 def _dose_comment(what: str) -> str:
@@ -285,6 +362,12 @@ def _derive(template: Dataset, series_uid: str, summation: str, what: str,
     identity keeps its description and comment too.
     """
     ds = copy.deepcopy(template)
+    # Eclipse's DVHs describe Eclipse's dose, not this one.  Eclipse ignores DVHs on import
+    # anyway ("DVH import is not supported") and computes its own from the dose and the
+    # structure set (#158).
+    for keyword in ("DVHSequence", "DVHNormalizationPoint", "DVHNormalizationDoseValue"):
+        if keyword in ds:
+            delattr(ds, keyword)
     ds.DoseUnits = "GY"
     # "PHYSICAL" is what a proton TPS writes even when the values are Gy(RBE); we follow that
     # convention so the cube lines up with the clinical plan rather than reading 10% low.
@@ -321,22 +404,24 @@ def _derive(template: Dataset, series_uid: str, summation: str, what: str,
     return ds
 
 
-def plan_copy(plan: Dataset) -> Dataset:
-    """The RTPLAN as a new plan, for Eclipse's DICOM Import of the bundle (#125).
+def plan_copy(plan: Dataset, tag: str, what: str, run_id: str) -> Dataset:
+    """The RTPLAN as a new plan, for one folder of the Eclipse import bundle (#125, #158).
 
     Eclipse refuses the clinical RTPLAN itself: "the plan already exists".  The copy gets new
-    SOP Instance and Series UIDs and a Plan ID ending in :data:`PLAN_LABEL_SUFFIX`, in case
-    Eclipse matches on the ID rather than the UID.  It is set UNAPPROVED, so a Monte Carlo
-    recalculation never shows up as an approved plan; the review attributes, which only an
-    approved or reviewed plan carries, go with it.  Beams, fraction groups and references to
-    the CT and structure set are kept, so the doses attach to the same beams.
+    SOP Instance and Series UIDs and the Plan ID ``<Eclipse Plan ID>_<tag>`` (:func:`plan_id`),
+    and its plan name says what it holds (``what``: "plan dose", "field 1 dose") and from which
+    run.  It is set UNAPPROVED, so a Monte Carlo recalculation never shows up as an approved
+    plan; the review attributes, which only an approved or reviewed plan carries, go with it.
+    Beams, fraction groups and references to the CT and structure set are kept, so the doses
+    attach to the same beams.
     """
     ds = copy.deepcopy(plan)
     ds.SOPInstanceUID = generate_uid()
     ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
     ds.SeriesInstanceUID = generate_uid()
-    label = str(getattr(plan, "RTPlanLabel", "") or "PLAN")
-    ds.RTPlanLabel = label[:16 - len(PLAN_LABEL_SUFFIX)] + PLAN_LABEL_SUFFIX
+    eclipse_id = str(getattr(plan, "RTPlanLabel", "") or "PLAN")
+    ds.RTPlanLabel = plan_id(eclipse_id, tag)
+    ds.RTPlanName = _plan_name(what, eclipse_id, run_id)
     ds.SeriesDescription = "PregDos TOPAS plan copy"
     ds.ApprovalStatus = "UNAPPROVED"
     for keyword in ("ReviewDate", "ReviewTime", "ReviewerName"):
@@ -363,33 +448,100 @@ def _for_plan_copy(ds: Dataset, copy_of_plan: Dataset, series_uid: str, what: st
     return ds
 
 
-def _add_to_bundle(zf: zipfile.ZipFile, name: str, ds: Dataset) -> None:
-    buffer = io.BytesIO()
-    ds.save_as(buffer, enforce_file_format=True)
-    zf.writestr(name, buffer.getvalue())
 
 
-def import_identity(run_dir: str | Path) -> Optional[dict]:
+class _Bundle:
+    """The Eclipse import bundle while it is written: one folder per Eclipse plan (#158).
+
+    Everything sits in one root folder named like the zip (:func:`bundle_stem`), so the zip
+    unpacks to a folder of the same name.
+    """
+
+    def __init__(self, zf: zipfile.ZipFile, stem: str, plan: Dataset, run_id: str):
+        self.zf, self.stem, self.plan, self.run_id = zf, stem, plan, run_id
+        #: ``(folder, Plan ID, what it holds)`` per folder, for the README.
+        self.rows: List[Tuple[str, str, str]] = []
+
+    def add_plan(self, folder: str, tag: str, what: str, holds: str, name: str, ds: Dataset) -> None:
+        """One folder: a new copy of the plan, and ``ds`` referencing it.
+
+        Each folder's dose is a series of its own: in Eclipse every folder is its own plan.
+        ``what`` ("plan", "field 1") goes into the DoseComment and the plan name, ``holds``
+        into the README.
+        """
+        copy_of_plan = plan_copy(self.plan, tag, f"{what} dose", self.run_id)
+        self._write(f"{folder}/{PLAN_COPY_NAME}", copy_of_plan)
+        self._write(f"{folder}/{name}", _for_plan_copy(ds, copy_of_plan, generate_uid(), what))
+        self.rows.append((folder, str(copy_of_plan.RTPlanLabel), holds))
+
+    def add_readme(self, text: str) -> None:
+        # CRLF: the bundle is opened on Windows workstations.
+        self.zf.writestr(f"{self.stem}/{README_NAME}", text.replace("\n", "\r\n"))
+
+    def _write(self, name: str, ds: Dataset) -> None:
+        buffer = io.BytesIO()
+        ds.save_as(buffer, enforce_file_format=True)
+        self.zf.writestr(f"{self.stem}/{name}", buffer.getvalue())
+
+
+def _readme(run_dir: Path, plan: Dataset, fields: int, fractions: int,
+            rows: List[Tuple[str, str, str]]) -> str:
+    """What the bundle holds and how to import it, for whoever unpacks it."""
+    width = max(len(folder) for folder, _, _ in rows)
+    table = "\n".join(f"  {folder:<{width}}  {label:<{PLAN_ID_MAX}}  {holds}" for folder, label, holds in rows)
+    eclipse_id = str(getattr(plan, "RTPlanLabel", "") or "PLAN")
+    return f"""\
+PregDos dose export for Eclipse's DICOM Import
+
+  Study:  {run_dir.parent.name}
+  Run:    {run_dir.name}
+  Plan:   {eclipse_id}, {fields} field(s), {fractions} fraction(s)
+  Built:  {datetime.now():%Y-%m-%d %H:%M}
+
+Import each folder below as its own plan.  Eclipse drops field doses that come
+with a plan dose for the same plan, so every folder carries its own copy of the
+plan (unapproved, with new UIDs), and its dose references that copy.
+
+  {"Folder":<{width}}  {"Plan ID":<{PLAN_ID_MAX}}  Holds
+{table}
+
+MC = Monte Carlo (TOPAS).  Doses are Gy(RBE) = physical dose x {PROTON_RBE}, for the
+whole course.
+
+Plan IDs are at most {PLAN_ID_MAX} characters, because Eclipse reserves the rest for a
+running number.  To make room for the tag, the end of the Eclipse Plan ID is
+cut; the plan name carries the full Plan ID and the run.
+
+Before importing a new run of the same plan, delete the previous plans with
+these Plan IDs in Eclipse.
+"""
+
+
+def import_identity(run_dir: str | Path) -> Optional[List[dict]]:
     """What the bundle's import creates in the TPS, or None if the bundle is not built.
 
-    ``{"plan_label", "plan_uid", "series_uid"}``: the plan copy's Plan ID and SOP Instance UID,
-    and the Series UID its doses share -- what someone needs to find them again after import,
-    so the results page shows them next to the download.  Read back from the bundle, since
-    the UIDs are minted when it is built.
+    One ``{"folder", "plan_label", "plan_uid"}`` per folder, in folder order: the plan copy's
+    Plan ID and SOP Instance UID, what someone needs to find it again after import, so the
+    results page shows them next to the download.  Read back from the bundle, since the UIDs
+    are minted when it is built.
 
     Never raises and never builds anything.  It is called at render time, where the export may
     simply not exist yet -- it is generated on first download -- and where a truncated or
     unreadable file has to read as "no identity to show" rather than as a 500.
     """
-    path = Path(run_dir) / IMPORT_BUNDLE_NAME
+    path = Path(run_dir) / bundle_name(run_dir)
     try:
+        plans = []
         with zipfile.ZipFile(path) as zf:
-            with zf.open(PLAN_COPY_NAME) as f:
-                plan = pydicom.dcmread(f)
-            with zf.open(PLAN_DOSE_NAME) as f:
-                dose = pydicom.dcmread(f, stop_before_pixels=True)
-        return {"plan_label": str(plan.RTPlanLabel), "plan_uid": str(plan.SOPInstanceUID),
-                "series_uid": str(dose.SeriesInstanceUID)}
+            for name in sorted(zf.namelist()):
+                if not name.endswith("/" + PLAN_COPY_NAME):
+                    continue
+                with zf.open(name) as f:
+                    plan = pydicom.dcmread(f, stop_before_pixels=True)
+                folder = name.split("/", 1)[1].rsplit("/", 1)[0]
+                plans.append({"folder": folder, "plan_label": str(plan.RTPlanLabel),
+                              "plan_uid": str(plan.SOPInstanceUID)})
+        return plans or None
     except Exception:  # noqa: BLE001 - absent, truncated or not DICOM all mean the same here
         return None
 
@@ -398,7 +550,7 @@ def exported_files(run_dir: str | Path) -> List[Path]:
     """The importable RTDOSE files already generated for this run, in import order."""
     run_dir = Path(run_dir)
     out = sorted(run_dir.glob(f"{FIELD_DOSE_PREFIX}*.dcm"))
-    for name in (PLAN_DOSE_NAME, IMPORT_BUNDLE_NAME):
+    for name in (PLAN_DOSE_NAME, bundle_name(run_dir)):
         if (run_dir / name).is_file():
             out.append(run_dir / name)
     return out
@@ -424,9 +576,9 @@ def ensure_dose_export(run_dir: str | Path) -> Tuple[List[Path], List[str]]:
     # inside the lock, so the second waits and then finds the export done.
     with portable.lock_file(run_dir / EXPORT_LOCK_NAME):
         # The bundle is written last, under a temporary name, so its presence means the whole
-        # export finished.  Anything less -- an interrupted export, or one from before #125
-        # with the old bundle -- is built again.
-        if (run_dir / PLAN_DOSE_NAME).is_file() and (run_dir / IMPORT_BUNDLE_NAME).is_file():
+        # export finished.  Anything less -- an interrupted export, or one by an earlier
+        # PregDos under a former bundle name (_FORMER_BUNDLE_NAMES) -- is built again.
+        if (run_dir / PLAN_DOSE_NAME).is_file() and (run_dir / bundle_name(run_dir)).is_file():
             return exported_files(run_dir), []
 
         if not field_cubes(run_dir):
@@ -445,8 +597,9 @@ def _overwritten_inputs(run_dir: Path, cubes: list[tuple[int, Path]]) -> list[st
     ``rtdose_field<nn>.dcm``.  The export would replace them with scaled doses, and a rebuild
     would then scale those again (Codex review of #132).
     """
+    bundle = bundle_name(run_dir)
     outputs = {f"{FIELD_DOSE_PREFIX}{number:02d}.dcm".lower() for number, _ in cubes}
-    outputs |= {PLAN_DOSE_NAME.lower(), IMPORT_BUNDLE_NAME.lower(), (IMPORT_BUNDLE_NAME + ".partial").lower()}
+    outputs |= {PLAN_DOSE_NAME.lower(), bundle.lower(), (bundle + ".partial").lower()}
     own = [path.name for _, path in cubes] + [path.name for path in results.field_inputs(run_dir).values()]
     return sorted({name for name in own if name.lower() in outputs})
 
@@ -459,8 +612,9 @@ def postprocess(run_dir: str | Path) -> List[Path]:
 
     Two sets are written.  The loose ``rtdose_*.dcm`` files reference the clinical RTPLAN, for
     Eclipse's Import Dosegrid, which takes them as they are.  The bundle, for its DICOM
-    Import, holds a copy of the RTPLAN under a new identity (:func:`plan_copy`) and the same
-    doses as new objects referencing it, each field dose its own beam (#125).
+    Import, holds one folder per Eclipse plan, each with its own copy of the RTPLAN
+    (:func:`plan_copy`) and a dose referencing it: the plan dose in one, each field's dose in
+    one of its own (#125, #158).
     """
     run_dir = Path(run_dir)
     cubes = field_cubes(run_dir)
@@ -493,46 +647,58 @@ def postprocess(run_dir: str | Path) -> List[Path]:
         raise RTDoseError("study needs both an RTPLAN and a clinical RTDOSE to build from")
 
     fractions = results.planned_fractions(plan_path) or 1
-    # dicomexport >= 1.5.0 names each cube after the DICOM BeamNumber, so a field number is
-    # only usable as a beam reference if the plan really has a beam with that number.  An
-    # element that is present but empty reads back as None, which `hasattr` would wave through
-    # and `int()` would then choke on -- the same guard `results.beam_names` already applies.
+    # dicomexport >= 1.5.0 names each cube after the DICOM BeamNumber.  Each field dose
+    # references its beam, and its plan's ID carries the number, so a cube whose number is
+    # not a beam of the plan cannot be exported.  An element that is present but empty reads
+    # back as None, which `hasattr` would wave through and `int()` would then choke on -- the
+    # same guard `results.beam_names` already applies.
     plan_beams = getattr(plan, "IonBeamSequence", None) or getattr(plan, "BeamSequence", None) or []
     beam_numbers = {
         int(b.BeamNumber)
         for b in plan_beams
         if getattr(b, "BeamNumber", None) is not None
     }
+    if strays := [number for number, _ in cubes if number not in beam_numbers]:
+        raise RTDoseError(
+            f"field(s) {', '.join(map(str, strays))} have no beam of that BeamNumber in the "
+            f"RTPLAN, so their doses cannot reference a beam. Convert the study again.")
 
     series_uid = generate_uid()
     written: List[Path] = []
 
-    copy_of_plan = plan_copy(pydicom.dcmread(plan_path))
-    bundle_series_uid = generate_uid()
-    bundle_path = run_dir / IMPORT_BUNDLE_NAME
-    partial_bundle = run_dir / (IMPORT_BUNDLE_NAME + ".partial")
-    bundle = zipfile.ZipFile(partial_bundle, "w", compression=zipfile.ZIP_DEFLATED)
+    stem = bundle_stem(run_dir)
+    bundle_path = run_dir / bundle_name(run_dir)
+    partial_bundle = run_dir / (bundle_path.name + ".partial")
+    zf = zipfile.ZipFile(partial_bundle, "w", compression=zipfile.ZIP_DEFLATED)
     try:
-        _add_to_bundle(bundle, PLAN_COPY_NAME, copy_of_plan)
-        written += _write_doses(run_dir, cubes, templates, plan, beam_numbers, fractions,
-                                series_uid, copy_of_plan, bundle_series_uid, bundle)
-        bundle.close()
+        bundle = _Bundle(zf, stem, pydicom.dcmread(plan_path), run_dir.name)
+        written += _write_doses(run_dir, cubes, templates, plan, fractions, series_uid,
+                                results.beam_names(plan_path), bundle)
+        bundle.add_readme(_readme(run_dir, plan, len(cubes), fractions, bundle.rows))
+        zf.close()
         partial_bundle.replace(bundle_path)
     finally:
-        bundle.close()
+        zf.close()
         partial_bundle.unlink(missing_ok=True)
-    (run_dir / _OLD_BUNDLE_NAME).unlink(missing_ok=True)
+    for former in _FORMER_BUNDLE_NAMES:
+        (run_dir / former).unlink(missing_ok=True)
     written.append(bundle_path)
     return written
 
 
 def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[Dataset],
-                 plan: Dataset, beam_numbers: set, fractions: int, series_uid: str,
-                 copy_of_plan: Dataset, bundle_series_uid: str, bundle: zipfile.ZipFile) -> List[Path]:
-    """Write each field dose and the plan dose, loose and into the bundle; the loose paths."""
+                 plan: Dataset, fractions: int, series_uid: str, names: dict,
+                 bundle: _Bundle) -> List[Path]:
+    """Write each field dose and the plan dose, loose and into the bundle; the loose paths.
+
+    The fields' folders and Plan IDs carry the BeamNumber, zero-padded to the widest number
+    among the exported fields: ``F1``..``F9``, and ``F01``..``F12`` once a field is numbered 10
+    or more.  Setup beams and unexported beams don't widen it.
+    """
     written: List[Path] = []
     total: Optional[np.ndarray] = None
     cube: Optional[Dataset] = None
+    width = len(str(max(number for number, _ in cubes)))
 
     for field_number, cube_path in cubes:
         cube = pydicom.dcmread(cube_path)
@@ -549,15 +715,16 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
             )
 
         total = dose.copy() if total is None else total + dose
-        beam_number = field_number if field_number in beam_numbers else None
-        ds = _derive(template, series_uid, "BEAM", f"field {field_number}", plan,
-                     beam_number=beam_number)
+        what = f"field {field_number}"
+        ds = _derive(template, series_uid, "BEAM", what, plan, beam_number=field_number)
         _encode(ds, dose)
         out = run_dir / f"{FIELD_DOSE_PREFIX}{field_number:02d}.dcm"
         ds.save_as(out, enforce_file_format=True)
         written.append(out)
-        _add_to_bundle(bundle, out.name,
-                       _for_plan_copy(ds, copy_of_plan, bundle_series_uid, f"field {field_number}"))
+        n = f"{field_number:0{width}d}"
+        name = names.get(field_number)
+        holds = f"dose of field {field_number} (BeamNumber {field_number}" + (f', "{name}")' if name else ")")
+        bundle.add_plan(f"{FIELD_DOSE_FOLDER_PREFIX}{n}", f"{FIELD_DOSE_TAG}{n}", what, holds, out.name, ds)
 
     # The summed cube: what clinical staff actually review, rather than field-by-field.
     assert total is not None and cube is not None
@@ -567,5 +734,8 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
     plan_out = run_dir / PLAN_DOSE_NAME
     ds.save_as(plan_out, enforce_file_format=True)
     written.append(plan_out)
-    _add_to_bundle(bundle, plan_out.name, _for_plan_copy(ds, copy_of_plan, bundle_series_uid, "plan"))
+    bundle.add_plan(PLAN_DOSE_FOLDER, PLAN_DOSE_TAG, "plan", "plan dose, the sum of all fields",
+                    plan_out.name, ds)
+    # The README lists the plan dose first, as the folders sort.
+    bundle.rows.sort()
     return written

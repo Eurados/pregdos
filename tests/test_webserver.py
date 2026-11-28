@@ -10,8 +10,8 @@ from unittest.mock import MagicMock
 import pydicom
 import pytest
 
-from pregdos import (dicom_intake, executor, overrides, reporting, results, structure_metrics,
-                     studies, webserver)
+from pregdos import (dicom_intake, executor, overrides, reporting, results, rtdose,
+                     structure_metrics, studies, webserver)
 from tests import dicom_factory
 from pregdos.webserver import app
 from pregdos.models import ConversionParameters, ConversionResult
@@ -1520,6 +1520,7 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     monkeypatch.setenv("PREGDOS_EXECUTOR", "local")
     run_id, run_dir = _completed_run(tmp_path, "alpha")
     (run_dir / "topas_field01.log").write_text("old log")
+    (run_dir / rtdose.bundle_name(run_dir)).write_bytes(b"PK old bundle")
     submit = mocker.patch(
         "pregdos.webserver.executor.submit_run",
         return_value=executor.RunInfo(
@@ -1536,6 +1537,7 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     assert not (run_dir / "topas_field01.exit_code").exists()
     assert not (run_dir / "topas_field01_neutron_BrainStem.csv").exists()
     assert not (run_dir / "topas_field01.log").exists()
+    assert not (run_dir / rtdose.bundle_name(run_dir)).exists()
 
 
 def test_run_detail_unparseable_csv_warns_not_500(client, tmp_path):
@@ -2011,16 +2013,18 @@ def test_rtdose_bundle_is_refused_while_the_run_is_unfinished(client, tmp_path):
     resp = client.get(f"/studies/alpha/{run_id}/rtdose", follow_redirects=True)
 
     assert b"must finish" in resp.data
-    assert not (run_dir / "rtdose_eclipse_import.zip").exists()
+    assert not (run_dir / rtdose.bundle_name(run_dir)).exists()
 
 
-def test_rtdose_bundle_is_built_on_demand_and_served(client, tmp_path, mocker):
+def test_rtdose_bundle_is_built_on_demand_and_served_under_the_study_and_run(client, tmp_path, mocker):
+    """The Eclipse users tell bundles apart by the name (#156, #158): the same scheme as the
+    run's other downloads, and kept out of shared caches like them."""
     run_id, run_dir = _completed_run(tmp_path)
     (run_dir / "topas_field01.dcm").write_bytes(b"cube")
 
     def fake_export(target):
-        (Path(target) / "rtdose_eclipse_import.zip").write_bytes(b"PK\x03\x04bundle")
-        return [Path(target) / "rtdose_eclipse_import.zip"], []
+        (Path(target) / rtdose.bundle_name(target)).write_bytes(b"PK\x03\x04bundle")
+        return [Path(target) / rtdose.bundle_name(target)], []
 
     export = mocker.patch("pregdos.webserver.rtdose.ensure_dose_export", side_effect=fake_export)
 
@@ -2029,6 +2033,10 @@ def test_rtdose_bundle_is_built_on_demand_and_served(client, tmp_path, mocker):
     assert resp.status_code == 200
     assert resp.data == b"PK\x03\x04bundle"
     export.assert_called_once()
+    expected = webserver._download_name("alpha", run_id, "_rtdose.zip")
+    assert expected == f"alpha__{run_id}_rtdose.zip" == rtdose.bundle_name(run_dir)
+    assert f'filename={expected}' in resp.headers["Content-Disposition"]
+    assert resp.headers["Cache-Control"] == "no-store"
 
 
 def test_rtdose_bundle_reports_why_it_could_not_be_built(client, tmp_path, mocker):
@@ -2081,14 +2089,14 @@ def test_a_dose_only_run_offers_its_dose_instead_of_reporting_as_empty(client, t
     """The #105 failure: the RTDOSE button lived inside the `groups` branch, so a run with no
     scorer rows could not reach it and said "No scorer output found" about a run that did
     exactly what was asked of it."""
-    run_id, _ = _dose_only_run(tmp_path)
+    run_id, run_dir = _dose_only_run(tmp_path)
 
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
 
     assert "No scorer output found in this run" not in body
     assert "No structure scorers were selected" in body
     assert f"/studies/alpha/{run_id}/rtdose" in body
-    assert "rtdose_eclipse_import.zip" in body       # named, since the import needs it
+    assert rtdose.bundle_name(run_dir) in body       # named, since the import needs it
     # The CSV and PDF summarise structure scorers, so with none they would be empty reports.
     assert f"/studies/alpha/{run_id}/report.csv" not in body
     assert f"/studies/alpha/{run_id}/report.pdf" not in body
@@ -2113,19 +2121,22 @@ def test_a_dose_only_run_names_the_export_uids_once_it_has_been_built(client, tm
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
     assert "built the first time it is downloaded" in body
 
-    dose = pydicom.dcmread(dicom_factory.write(run_dir / "rtdose_plan.dcm", "RTDOSE"))
-    plan_path = dicom_factory.write(tmp_path / "rtplan_pregdos.dcm", "RTPLAN")
-    plan = pydicom.dcmread(plan_path)
-    plan.RTPlanLabel = "Brain_fin2_MC"
-    plan.save_as(plan_path)
-    with zipfile.ZipFile(run_dir / "rtdose_eclipse_import.zip", "w") as zf:
-        zf.write(plan_path, "rtplan_pregdos.dcm")
-        zf.write(run_dir / "rtdose_plan.dcm", "rtdose_plan.dcm")
+    stem = rtdose.bundle_stem(run_dir)
+    plans = []
+    with zipfile.ZipFile(run_dir / rtdose.bundle_name(run_dir), "w") as zf:
+        for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_F1", "Brai_MCDoseF1")):
+            plan_path = dicom_factory.write(tmp_path / f"{label}.dcm", "RTPLAN")
+            plan = pydicom.dcmread(plan_path)
+            plan.RTPlanLabel = label
+            plan.save_as(plan_path)
+            zf.write(plan_path, f"{stem}/{folder}/rtplan.dcm")
+            plans.append(plan)
 
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
-    assert "Brain_fin2_MC" in body
-    assert str(plan.SOPInstanceUID) in body
-    assert str(dose.SeriesInstanceUID) in body
+    for plan, folder in zip(plans, ("1_dose_plan", "2_dose_F1")):
+        assert str(plan.RTPlanLabel) in body
+        assert str(plan.SOPInstanceUID) in body
+        assert f"{folder}/" in body
 
 
 def test_a_dose_only_run_that_is_still_going_says_so(client, tmp_path):

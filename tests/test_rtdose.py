@@ -190,8 +190,11 @@ def _clinical(beam=None, instance=1, plan_uid=PLAN_UID, position=(0.0, 0.0, 0.0)
     return ds
 
 
-def _study(tmp_path, monkeypatch, clinical, beams=(1, 2)):
-    """A study with an RTPLAN, the given clinical RTDOSEs, and a finished run of ``beams``."""
+def _study(tmp_path, monkeypatch, clinical, beams=(1, 2), plan_beams=None):
+    """A study with an RTPLAN, the given clinical RTDOSEs, and a finished run of ``beams``.
+
+    The plan has ``plan_beams`` (default: ``beams``), e.g. a setup beam that was not exported.
+    """
     dicom, run = tmp_path / "dicom", tmp_path / "run"
     dicom.mkdir()
     run.mkdir()
@@ -213,7 +216,7 @@ def _study(tmp_path, monkeypatch, clinical, beams=(1, 2)):
     group.NumberOfFractionsPlanned = 1
     plan.FractionGroupSequence = [group]
     beam_items = []
-    for number in beams:
+    for number in plan_beams or beams:
         beam = Dataset()
         beam.BeamNumber = number
         beam.BeamName = f"F{number}"
@@ -318,91 +321,223 @@ def test_grids_match_despite_topas_shorter_positions():
     assert rtdose._same_grid(eclipse, topas)
 
 
-# --- The Eclipse import bundle: an RTPLAN copy and every dose referencing it (#125) -----------
+# --- The Eclipse import bundle: one folder per Eclipse plan (#125, #158) ---------------------
 #
-# Eclipse's DICOM Import refuses the clinical RTPLAN ("the plan already exists"), so the bundle
-# carries a copy under a new identity, and the doses reference the copy.  The loose files keep
-# referencing the clinical plan, for Import Dosegrid, which takes them as they are.
+# Eclipse's DICOM Import refuses the clinical RTPLAN ("the plan already exists"), drops field
+# doses that come with a plan dose for the same plan, and refuses field doses for a plan that
+# has a plan dose.  So each folder carries its own copy of the plan and one dose referencing
+# it.  The loose files keep referencing the clinical plan, for Import Dosegrid.
 
-def _bundle(run):
-    with zipfile.ZipFile(run / rtdose.IMPORT_BUNDLE_NAME) as zf:
-        return {name: pydicom.dcmread(zf.open(name)) for name in zf.namelist()}
+def _members(run) -> list[str]:
+    """Every name in the bundle, below its one root folder."""
+    stem = rtdose.bundle_stem(run)
+    with zipfile.ZipFile(run / rtdose.bundle_name(run)) as zf:
+        names = zf.namelist()
+    assert names and all(name.startswith(stem + "/") for name in names)
+    return [name.removeprefix(stem + "/") for name in names]
 
 
-def test_bundle_holds_a_plan_copy_and_every_dose_referencing_it(tmp_path, monkeypatch):
+def _bundle(run) -> dict[str, Dataset]:
+    """The bundle's DICOM files, by their names below its one root folder."""
+    stem = rtdose.bundle_stem(run)
+    with zipfile.ZipFile(run / rtdose.bundle_name(run)) as zf:
+        return {name: pydicom.dcmread(zf.open(f"{stem}/{name}"))
+                for name in _members(run) if name.endswith(".dcm")}
+
+
+def _readme(run) -> str:
+    with zipfile.ZipFile(run / rtdose.bundle_name(run)) as zf:
+        return zf.read(f"{rtdose.bundle_stem(run)}/{rtdose.README_NAME}").decode()
+
+
+def test_bundle_has_one_folder_per_eclipse_plan(tmp_path, monkeypatch):
     clinical = [_clinical(beam=1), _clinical(beam=2)]
     run = _study(tmp_path, monkeypatch, clinical)
     loose_fields, loose_plan = _exported(run)
     bundle = _bundle(run)
 
-    assert sorted(bundle) == sorted([rtdose.PLAN_COPY_NAME, "rtdose_field01.dcm",
-                                     "rtdose_field02.dcm", rtdose.PLAN_DOSE_NAME])
-    copy_of_plan = bundle[rtdose.PLAN_COPY_NAME]
-    assert copy_of_plan.SOPInstanceUID != PLAN_UID
-    assert copy_of_plan.file_meta.MediaStorageSOPInstanceUID == copy_of_plan.SOPInstanceUID
-    assert [int(b.BeamNumber) for b in copy_of_plan.IonBeamSequence] == [1, 2]
+    assert sorted(_members(run)) == [
+        "1_dose_plan/rtdose_plan.dcm", "1_dose_plan/rtplan.dcm",
+        "2_dose_F1/rtdose_field01.dcm", "2_dose_F1/rtplan.dcm",
+        "2_dose_F2/rtdose_field02.dcm", "2_dose_F2/rtplan.dcm",
+        "README.txt",
+    ]
+    folders = {"1_dose_plan": "rtdose_plan.dcm", "2_dose_F1": "rtdose_field01.dcm",
+               "2_dose_F2": "rtdose_field02.dcm"}
+    copies = {folder: bundle[f"{folder}/rtplan.dcm"] for folder in folders}
+    doses = {folder: bundle[f"{folder}/{name}"] for folder, name in folders.items()}
 
-    doses = [bundle[name] for name in sorted(bundle) if name.startswith("rtdose_")]
-    assert {ds.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID for ds in doses} == {
-        copy_of_plan.SOPInstanceUID}
-    assert len({ds.SeriesInstanceUID for ds in doses}) == 1
-    assert rtdose._beam_references(bundle["rtdose_field01.dcm"]) == (1,)
-    assert rtdose._beam_references(bundle["rtdose_field02.dcm"]) == (2,)
-    assert rtdose._beam_references(bundle[rtdose.PLAN_DOSE_NAME]) == ()
-    assert bundle[rtdose.PLAN_DOSE_NAME].DoseSummationType == "PLAN"
+    # Every folder is a plan of its own: its own copy, and its dose references that copy.
+    assert len({ds.SOPInstanceUID for ds in copies.values()}) == 3
+    assert PLAN_UID not in {ds.SOPInstanceUID for ds in copies.values()}
+    for folder in folders:
+        assert copies[folder].file_meta.MediaStorageSOPInstanceUID == copies[folder].SOPInstanceUID
+        assert [int(b.BeamNumber) for b in copies[folder].IonBeamSequence] == [1, 2]
+        assert doses[folder].ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID == copies[folder].SOPInstanceUID
+    assert len({ds.SeriesInstanceUID for ds in doses.values()}) == 3
+
+    assert rtdose._beam_references(doses["2_dose_F1"]) == (1,)
+    assert rtdose._beam_references(doses["2_dose_F2"]) == (2,)
+    assert rtdose._beam_references(doses["1_dose_plan"]) == ()
+    assert doses["1_dose_plan"].DoseSummationType == "PLAN"
 
     # New objects, not the loose ones again: Eclipse would take them for the same doses.
     loose = [*loose_fields.values(), loose_plan]
-    assert not {ds.SOPInstanceUID for ds in doses} & {ds.SOPInstanceUID for ds in loose}
+    assert not {ds.SOPInstanceUID for ds in doses.values()} & {ds.SOPInstanceUID for ds in loose}
     assert {ds.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID for ds in loose} == {PLAN_UID}
-    np.testing.assert_array_equal(bundle[rtdose.PLAN_DOSE_NAME].pixel_array, loose_plan.pixel_array)
+    np.testing.assert_array_equal(doses["1_dose_plan"].pixel_array, loose_plan.pixel_array)
 
 
-def test_plan_copy_is_a_new_unapproved_plan_with_its_own_id(tmp_path, monkeypatch):
+def test_bundle_is_named_after_the_study_and_run_and_unpacks_to_that_name(tmp_path, monkeypatch):
+    study = tmp_path / "PT2_PCSV3_2"
+    study.mkdir()
+    run = _study(study, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    run = run.rename(study / "run_20261127_234016")
+
+    paths = rtdose.postprocess(run)
+
+    assert paths[-1] == run / "PT2_PCSV3_2__run_20261127_234016_rtdose.zip"
+    with zipfile.ZipFile(paths[-1]) as zf:
+        assert {name.split("/")[0] for name in zf.namelist()} == {"PT2_PCSV3_2__run_20261127_234016_rtdose"}
+
+
+def test_a_long_study_name_is_cut_so_the_bundle_can_still_be_written(tmp_path, monkeypatch):
+    """Study names have no length cap; 220 characters gave a .zip.partial name past the file
+    system's 255 bytes, and the export failed with ENAMETOOLONG (Codex review of #158)."""
+    study = tmp_path / ("S" * 219 + "_x")
+    study.mkdir()
+    run = _study(study, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    run = run.rename(study / "run_20261127_234016")
+
+    paths = rtdose.postprocess(run)
+
+    assert paths[-1].name == "S" * rtdose.BUNDLE_STUDY_MAX + "__run_20261127_234016_rtdose.zip"
+    assert len(paths[-1].name + ".partial") < 255
+    assert "1_dose_plan/rtplan.dcm" in _members(run)
+
+
+def test_plan_copies_are_new_unapproved_plans_with_tagged_ids(tmp_path, monkeypatch):
     run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
     rtdose.postprocess(run)
     clinical_plan = pydicom.dcmread(tmp_path / "dicom" / "RN.plan.dcm")
-    copy_of_plan = _bundle(run)[rtdose.PLAN_COPY_NAME]
+    bundle = _bundle(run)
 
-    assert copy_of_plan.RTPlanLabel == "Brain_fin2_MC"
-    assert copy_of_plan.SeriesInstanceUID != clinical_plan.SeriesInstanceUID
-    assert copy_of_plan.ApprovalStatus == "UNAPPROVED"
-    for keyword in ("ReviewDate", "ReviewTime", "ReviewerName"):
-        assert keyword not in copy_of_plan
+    # Brain_fin2 is cut to make room for the tag within 13 characters; the dangling _ goes too.
+    assert [bundle[f"{f}/rtplan.dcm"].RTPlanLabel for f in ("1_dose_plan", "2_dose_F1", "2_dose_F2")] \
+        == ["Brain_MCDose", "Brai_MCDoseF1", "Brai_MCDoseF2"]
+    assert bundle["1_dose_plan/rtplan.dcm"].RTPlanName == "PregDos plan dose, Brain_fin2, run"
+    assert bundle["2_dose_F2/rtplan.dcm"].RTPlanName == "PregDos field 2 dose, Brain_fin2, run"
+    for folder in ("1_dose_plan", "2_dose_F1"):
+        copy_of_plan = bundle[f"{folder}/rtplan.dcm"]
+        assert copy_of_plan.SeriesInstanceUID != clinical_plan.SeriesInstanceUID
+        assert copy_of_plan.ApprovalStatus == "UNAPPROVED"
+        for keyword in ("ReviewDate", "ReviewTime", "ReviewerName"):
+            assert keyword not in copy_of_plan
 
 
-def test_plan_copy_id_stays_within_sixteen_characters():
-    plan = Dataset()
-    plan.file_meta = FileMetaDataset()
-    plan.RTPlanLabel = "SixteenCharsLong"
+@pytest.mark.parametrize("eclipse_id, tag, expected", [
+    ("SW_PcsV3", "MCDose", "SW_Pcs_MCDose"),
+    ("SW_PcsV3", "MCDoseF1", "SW_P_MCDoseF1"),
+    ("Wendi", "MCDose", "Wendi_MCDose"),
+    ("AB_CDEF", "MCDoseF12", "AB_MCDoseF12"),        # the cut leaves "AB_"; the _ goes
+    ("", "MCDose", "PLAN_MCDose"),
+])
+def test_plan_id_keeps_the_tag_whole_within_eclipses_thirteen_characters(eclipse_id, tag, expected):
+    assert rtdose.plan_id(eclipse_id, tag) == expected
+    assert len(expected) <= rtdose.PLAN_ID_MAX == 13
 
-    assert rtdose.plan_copy(plan).RTPlanLabel == "SixteenCharsL_MC"
+
+def test_a_tag_that_leaves_no_room_is_refused():
+    with pytest.raises(rtdose.RTDoseError, match="no room"):
+        rtdose.plan_id("Brain", "MCDoseF12345")
+
+
+def test_the_longest_plan_name_fits_dicom_lo():
+    name = rtdose._plan_name("field 12 dose", "SixteenCharsLong", "run_20261127_234016_2")
+    assert len(name) <= 64 and name.endswith("run_20261127_234016_2")
+
+
+def test_field_numbers_are_padded_only_when_a_field_number_has_two_digits(tmp_path, monkeypatch):
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=12)], beams=(1, 12))
+    rtdose.postprocess(run)
+    bundle = _bundle(run)
+
+    assert bundle["2_dose_F01/rtplan.dcm"].RTPlanLabel == "Bra_MCDoseF01"
+    assert bundle["2_dose_F12/rtplan.dcm"].RTPlanLabel == "Bra_MCDoseF12"
+
+
+def test_a_beam_that_was_not_exported_does_not_widen_the_field_numbers(tmp_path, monkeypatch):
+    """A setup beam numbered 10 must not turn three treatment fields into F01..F03."""
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)], plan_beams=(1, 2, 10))
+    rtdose.postprocess(run)
+
+    assert {name.split("/")[0] for name in _bundle(run) if name.startswith("2_dose_F")} == {"2_dose_F1", "2_dose_F2"}
+
+
+def test_a_cube_numbered_like_no_beam_of_the_plan_is_refused(tmp_path, monkeypatch):
+    """Its dose could reference no beam, and its plan's ID would name a field the plan lacks."""
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)], plan_beams=(1,))
+
+    with pytest.raises(rtdose.RTDoseError, match=r"field\(s\) 2 have no beam"):
+        rtdose.postprocess(run)
+
+
+def test_readme_names_every_folder_and_its_plan_id(tmp_path, monkeypatch):
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    rtdose.postprocess(run)
+    readme = _readme(run)
+
+    assert "\r\n" in readme
+    for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_F1", "Brai_MCDoseF1"),
+                          ("2_dose_F2", "Brai_MCDoseF2")):
+        assert any(folder in line and label in line for line in readme.splitlines())
+    assert "13 characters" in readme
+    assert "delete the previous plans" in readme
+
+
+def test_no_exported_dose_carries_eclipses_dvhs(tmp_path, monkeypatch):
+    """Eclipse's DVHs describe Eclipse's dose; Eclipse ignores DVHs on import anyway."""
+    clinical = [_clinical(beam=1), _clinical(beam=2), _clinical()]
+    for ds in clinical:
+        dvh = Dataset()
+        dvh.DVHType = "CUMULATIVE"
+        ds.DVHSequence = [dvh]
+        ds.DVHNormalizationDoseValue = "1.0"
+    run = _study(tmp_path, monkeypatch, clinical)
+    fields, plan = _exported(run)
+
+    doses = [*fields.values(), plan, *(ds for name, ds in _bundle(run).items() if "rtdose_" in name)]
+    assert len(doses) == 6
+    for ds in doses:
+        assert "DVHSequence" not in ds and "DVHNormalizationDoseValue" not in ds
 
 
 def test_bundle_plan_dose_is_new_even_where_the_loose_one_keeps_eclipses_identity(tmp_path, monkeypatch):
     clinical = [_clinical()]
     run = _study(tmp_path, monkeypatch, clinical)
     _, loose_plan = _exported(run)
-    bundled_plan = _bundle(run)[rtdose.PLAN_DOSE_NAME]
+    bundled_plan = _bundle(run)["1_dose_plan/rtdose_plan.dcm"]
 
     assert loose_plan.SOPInstanceUID == clinical[0].SOPInstanceUID
     assert bundled_plan.SOPInstanceUID != clinical[0].SOPInstanceUID
     assert "PregDos" in bundled_plan.DoseComment
 
 
-def test_an_export_from_before_the_full_bundle_is_built_again(tmp_path, monkeypatch):
-    """A run exported before #125 has the plan dose and the old two-file bundle; asking for
-    the export again must give it the full bundle, and not leave the old one behind."""
+@pytest.mark.parametrize("former", ["rtdose_eclipse_import.zip", "rtdose_plan_eclipse_import.zip"])
+def test_an_export_by_an_earlier_pregdos_is_built_again(tmp_path, monkeypatch, former):
+    """A run exported with the flat bundle of #125, or the two-file one before it, has the plan
+    dose and the old bundle; asking for the export again must give it the folder layout, and
+    not leave the old bundle behind."""
     run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
     (run / rtdose.PLAN_DOSE_NAME).write_bytes(b"old plan dose")
-    (run / "rtdose_plan_eclipse_import.zip").write_bytes(b"PK old bundle")
+    (run / former).write_bytes(b"PK old bundle")
 
     paths, warnings = rtdose.ensure_dose_export(run)
 
     assert warnings == []
-    assert run / rtdose.IMPORT_BUNDLE_NAME in paths
-    assert not (run / "rtdose_plan_eclipse_import.zip").exists()
-    assert rtdose.PLAN_COPY_NAME in _bundle(run)
+    assert run / rtdose.bundle_name(run) in paths
+    assert not (run / former).exists()
+    assert "1_dose_plan/rtplan.dcm" in _bundle(run)
 
 
 def test_a_failed_export_leaves_no_bundle(tmp_path, monkeypatch):
@@ -416,40 +551,42 @@ def test_a_failed_export_leaves_no_bundle(tmp_path, monkeypatch):
 
     with pytest.raises(rtdose.RTDoseError):
         rtdose.postprocess(run)
-    assert not (run / rtdose.IMPORT_BUNDLE_NAME).exists()
+    assert not (run / rtdose.bundle_name(run)).exists()
     assert not list(run.glob("*.partial"))
 
 
-def test_import_identity_names_what_the_import_creates(tmp_path, monkeypatch):
+def test_import_identity_names_every_plan_the_import_creates(tmp_path, monkeypatch):
     run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
     assert rtdose.import_identity(run) is None          # built on first download only
 
     rtdose.postprocess(run)
     bundle = _bundle(run)
 
-    assert rtdose.import_identity(run) == {
-        "plan_label": "Brain_fin2_MC",
-        "plan_uid": str(bundle[rtdose.PLAN_COPY_NAME].SOPInstanceUID),
-        "series_uid": str(bundle[rtdose.PLAN_DOSE_NAME].SeriesInstanceUID),
-    }
+    assert rtdose.import_identity(run) == [
+        {"folder": folder, "plan_label": label, "plan_uid": str(bundle[f"{folder}/rtplan.dcm"].SOPInstanceUID)}
+        for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_F1", "Brai_MCDoseF1"),
+                              ("2_dose_F2", "Brai_MCDoseF2"))
+    ]
 
 
 def test_import_identity_survives_a_bundle_it_cannot_read(tmp_path):
     """Called on every render of a finished run, so a truncated export has to degrade to
     "nothing to show" rather than take the results page down."""
-    (tmp_path / rtdose.IMPORT_BUNDLE_NAME).write_bytes(b"not a zip at all")
+    (tmp_path / rtdose.bundle_name(tmp_path)).write_bytes(b"not a zip at all")
 
     assert rtdose.import_identity(tmp_path) is None
 
 
-def test_every_dose_shares_one_series_named_for_all_and_says_which_it_is(tmp_path, monkeypatch):
+def test_every_dose_is_named_for_all_and_says_which_it_is(tmp_path, monkeypatch):
     """A TPS shows a series by one description; it named the series after field 1 (#125)."""
     run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
     fields, plan = _exported(run)
     bundle = _bundle(run)
 
+    assert len({ds.SeriesInstanceUID for ds in (fields[1], fields[2], plan)}) == 1
     for doses in ([fields[1], fields[2], plan],
-                  [bundle["rtdose_field01.dcm"], bundle["rtdose_field02.dcm"], bundle[rtdose.PLAN_DOSE_NAME]]):
+                  [bundle["2_dose_F1/rtdose_field01.dcm"], bundle["2_dose_F2/rtdose_field02.dcm"],
+                   bundle["1_dose_plan/rtdose_plan.dcm"]]):
         assert {ds.SeriesDescription for ds in doses} == {rtdose.DOSE_SERIES_DESCRIPTION}
         assert [ds.DoseComment.split(":")[0] for ds in doses] == [
             "PregDos/TOPAS field 1", "PregDos/TOPAS field 2", "PregDos/TOPAS plan"]
@@ -485,7 +622,7 @@ def test_two_simultaneous_exports_build_once_and_leave_a_sound_bundle(tmp_path, 
 
     assert len(calls) == 1
     assert [warnings for _, warnings in outcomes] == [[], []]
-    with zipfile.ZipFile(run / rtdose.IMPORT_BUNDLE_NAME) as zf:
+    with zipfile.ZipFile(run / rtdose.bundle_name(run)) as zf:
         assert zf.testzip() is None
     assert not list(run.glob("*.partial"))
 

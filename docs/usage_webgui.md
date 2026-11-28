@@ -231,9 +231,28 @@ The result page groups downloads under **Downloads**:
 - **RTDOSE**: DICOM dose export for TPS import, when TOPAS DICOM dose files are available.
 
 A run with no structures selected has no scorer results to report, so it offers **RTDOSE**
-alone: the CSV and PDF summarise structure scorers and would be empty reports. The exported
-object's SeriesInstanceUID and SOPInstanceUID are shown next to that download once the export
-exists, which is the first time it is downloaded.
+alone: the CSV and PDF summarise structure scorers and would be empty reports.
+
+The RTDOSE download is `<study>__<run id>_rtdose.zip` and unpacks to a folder of the same name.
+It holds one folder per plan for Eclipse's DICOM Import, because Eclipse drops field doses that
+come with a plan dose for the same plan:
+
+```text
+<study>__<run id>_rtdose/
+  README.txt
+  1_dose_plan/          rtplan.dcm, rtdose_plan.dcm       <Plan ID>_MCDose
+  2_dose_F1/            rtplan.dcm, rtdose_field01.dcm    <Plan ID>_MCDoseF1
+  2_dose_F2/            ...
+```
+
+Each folder's `rtplan.dcm` is an unapproved copy of the plan with new UIDs, and its dose
+references that copy. `F<n>` is the field's BeamNumber, zero-padded once a field is numbered 10
+or more. The Plan IDs stay within 13 characters: Eclipse reserves the rest of DICOM's 16 for a
+running number and cuts the ID on the first edit. So the end of the Eclipse Plan ID is cut to
+make room for the tag, and the plan name carries the full ID and the run. Before importing a new
+run of the same plan, delete the previous plans in Eclipse, since their Plan IDs are the same.
+The created Plan IDs and UIDs are shown next to the download once the export exists, which is
+the first time it is downloaded.
 
 The **Files** table lists generated TOPAS inputs, logs, scorer CSV files, DICOM dose files, and
 metadata files from the run directory.
