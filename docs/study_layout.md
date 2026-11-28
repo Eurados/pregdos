@@ -24,7 +24,8 @@ and auto-reaped after ~30 days so stale runs do not pile up.
       topas_field01_<scorer>.csv
       structure_mask_prepass.txt
       structure_metrics.json
-      rtdose_eclipse_import.zip
+      rtdose_field<nn>.dcm, rtdose_plan.dcm
+      <study>__run_<YYYYmmdd_HHMMSS>_rtdose.zip
 ```
 
 The exact files depend on selected scorers, executor backend, and whether DICOM RTDOSE export
