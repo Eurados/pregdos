@@ -1639,6 +1639,7 @@ def run_detail(study, run_id):
         submitted=info.submitted if info else None,
         can_cancel=status in (executor.RUNNING, executor.QUEUED),
         can_rerun=status in (executor.COMPLETED, executor.FAILED, executor.CANCELED),
+        can_submit=status == NOT_SUBMITTED and bool(_run_input_files(run_dir)),
         can_move_up=status == executor.QUEUED and info is not None and info.backend == executor.LOCAL,
         logs=[f["name"] for f in files if f["name"].endswith(".log")],
     )
@@ -1820,6 +1821,30 @@ def rerun_run(study, run_id):
     # `run.submit.rejected`).
     _clear_run_outputs(run_dir)
     audit.event("run.rerun", study=study, run=run_id, fields=len(out_files))
+    return _submit_topas_files(study, run_id, run_dir, out_files)
+
+
+@app.route("/studies/<study>/<run_id>/submit", methods=["POST"])
+def submit_converted_run(study, run_id):
+    """Submit a run that was converted but never submitted (#157).
+
+    Leaving the "TOPAS input files ready" page any way but "Submit Jobs" (e.g. "Convert
+    another study") left a run with its field files and no ``run.json``, and nothing in the UI
+    could start it.  Unlike Rerun there is nothing to clear, so no ``run.rerun`` event.
+    """
+    run_dir = _resolve_run(study, run_id)
+    if run_dir is None:
+        flash("Run directory not found.")
+        return redirect(url_for("list_studies"))
+    status = _run_status(run_dir)
+    if status != NOT_SUBMITTED:
+        flash(f"Run {run_id} is {status}; it has been submitted already.")
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
+
+    out_files = _run_input_files(run_dir)
+    if not out_files:
+        flash("No TOPAS field input files found to submit.")
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
     return _submit_topas_files(study, run_id, run_dir, out_files)
 
 

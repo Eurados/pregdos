@@ -1424,6 +1424,59 @@ def test_run_detail_shows_cancel_button_for_unfinished_run(client, tmp_path):
     assert f"/studies/alpha/{run_id}/cancel" in body
 
 
+def _converted_run(tmp_path, study="alpha"):
+    """A run as "Convert another study" leaves it: field inputs, no run.json (#157)."""
+    _make_study(tmp_path, study)
+    run_id, run_dir = studies.create_run(tmp_path, study)
+    (run_dir / "topas_field01.txt").write_text("# field 1\n")
+    (run_dir / "topas_field02.txt").write_text("# field 2\n")
+    return run_id, run_dir
+
+
+def test_a_converted_run_that_was_never_submitted_can_be_submitted_from_its_page(client, tmp_path):
+    run_id, _ = _converted_run(tmp_path)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "not submitted" in body
+    assert "Submit run" in body
+    assert f"/studies/alpha/{run_id}/submit" in body
+    assert "Cancel run" not in body
+    assert "Rerun" not in body
+
+
+def test_submitting_a_converted_run_submits_its_fields(client, tmp_path, mocker, monkeypatch):
+    monkeypatch.setenv("PREGDOS_EXECUTOR", "local")
+    run_id, run_dir = _converted_run(tmp_path)
+    mocker.patch("pregdos.webserver.versions.submit_blocker", return_value=None)
+    submit = mocker.patch(
+        "pregdos.webserver.executor.submit_run",
+        return_value=executor.RunInfo(
+            backend=executor.LOCAL, submitted="now",
+            fields=[executor.FieldJob("topas_field01.txt", ""), executor.FieldJob("topas_field02.txt", "")],
+        ),
+    )
+
+    resp = client.post(f"/studies/alpha/{run_id}/submit")
+
+    assert resp.status_code == 302
+    submit.assert_called_once_with(run_dir, ["topas_field01.txt", "topas_field02.txt"])
+
+
+def test_submit_route_refuses_a_run_that_was_submitted_already(client, tmp_path, mocker):
+    run_id, run_dir = _converted_run(tmp_path)
+    (run_dir / "run.json").write_text(json.dumps({
+        "backend": "local", "submitted": "now",
+        "fields": [{"topas_file": "topas_field01.txt", "ident": "1"}],
+    }))
+    submit = mocker.patch("pregdos.webserver.executor.submit_run")
+
+    resp = client.post(f"/studies/alpha/{run_id}/submit", follow_redirects=True)
+
+    assert b"submitted already" in resp.data
+    submit.assert_not_called()
+
+
 def test_cancel_run_route_cancels_unfinished_run(client, tmp_path, mocker):
     _make_study(tmp_path, "alpha")
     run_id, run_dir = studies.create_run(tmp_path, "alpha")
