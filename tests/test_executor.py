@@ -975,3 +975,37 @@ def test_thread_count_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
     assert content == raw
     assert hashlib.sha256(content).hexdigest() == sha
     assert b"i:Ts/NumberOfThreads                     = 8" in path.read_bytes()
+
+
+# --- The partition chosen at submission (#146) ---
+
+@pytest.mark.parametrize("chosen, configured, expected", [
+    ("long", "short", "--partition=long"),
+    ("", "short", None),                      # SLURM's default: no flag at all
+    (None, "short", "--partition=short"),     # nothing chosen: the config, as before
+    (None, "", None),
+])
+def test_the_chosen_partition_overrides_the_configured_one(tmp_path, write_config, chosen, configured, expected):
+    write_config(f'[scheduler]\npartition = "{configured}"\nsubmit_as_user = ""\n')
+
+    argv = executor._sbatch_argv(tmp_path, "topas_field01.txt", chosen)
+
+    flags = [a for a in argv if a.startswith("--partition")]
+    assert flags == ([expected] if expected else [])
+
+
+def test_run_json_records_the_partition(tmp_path):
+    info = executor.RunInfo(backend=executor.SLURM, submitted="now",
+                            fields=[executor.FieldJob("topas_field01.txt", "7")], partition="long")
+    executor._write_run_metadata(tmp_path, info)
+
+    read = executor.read_run_metadata(tmp_path)
+    assert read is not None and read.partition == "long"
+
+
+def test_a_run_from_before_the_partition_was_recorded_reads_as_none(tmp_path):
+    (tmp_path / "run.json").write_text(json.dumps({
+        "backend": "slurm", "submitted": "now", "fields": [{"topas_file": "topas_field01.txt", "ident": "7"}]}))
+
+    read = executor.read_run_metadata(tmp_path)
+    assert read is not None and read.partition is None

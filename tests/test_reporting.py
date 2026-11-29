@@ -341,3 +341,15 @@ def test_a_partly_self_overridden_structure_is_not_called_wholly_overridden():
         {"override": "Body", "material": "G4_WATER", "voxel_count": 4, "volume_cm3": 6.0}]}
     (warning,) = reporting._override_overlap_warnings("Body", metric)
     assert warning.startswith("6 cm³ of Body (60 % of it) are overridden with G4_WATER.")
+
+
+@pytest.mark.parametrize("backend, partition, shown", [
+    ("local", None, "local"),
+    ("slurm", "long", "SLURM, partition long"),
+    ("slurm", "", "SLURM, default partition"),
+    ("slurm", None, "SLURM"),
+])
+def test_the_report_says_where_the_run_executed(backend, partition, shown):
+    from pregdos import executor
+    info = executor.RunInfo(backend=backend, submitted="now", partition=partition)
+    assert reporting._execution_field(info) == shown

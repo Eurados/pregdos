@@ -87,7 +87,9 @@ class Scheduler:
     own site default for the partition, account, QoS, time limit and memory.
     """
 
-    partition: str = ""
+    partition: str = ""              # preselected at submission; "" = SLURM's default (#146)
+    # The partitions offered at submission; empty = every one `sinfo` lists (#146).
+    partitions: List[str] = field(default_factory=list)
     account: str = ""
     qos: str = ""
     walltime: str = ""               # --time, e.g. "04:00:00"
@@ -422,6 +424,13 @@ def _validate_auth(cfg: Config, where: str) -> None:
     # inside it.  A stray integer would simply never match a username, locking out the person
     # who wrote it with no error anywhere -- and, since the list is a *filter*, doing so
     # silently.
+    for value in cfg.scheduler.partitions:
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(
+                f"{where}: [scheduler] partitions: every entry must be a non-empty string, "
+                f"got {value!r}"
+            )
+
     for value in cfg.auth.allow_users:
         if not isinstance(value, str) or not value.strip():
             raise ConfigError(

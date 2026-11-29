@@ -251,6 +251,9 @@ class RunInfo:
     conversion: Optional[provenance.ConversionRecord] = None
     """What dicomexport converted the run with, from the first field's header at submission.
     None for a run converted by dicomexport < 2.0, or submitted before this was recorded."""
+    partition: Optional[str] = None
+    """The SLURM partition the fields went to, ``""`` for SLURM's default (#146).  None on the
+    local backend, and for a run submitted before this was recorded."""
 
 
 def _write_run_metadata(run_dir: Path, info: RunInfo) -> None:
@@ -275,6 +278,7 @@ def _write_run_metadata(run_dir: Path, info: RunInfo) -> None:
         "material_table": info.material_table,
         "material_table_sha256": info.material_table_sha256,
         "conversion": info.conversion.to_json() if info.conversion else None,
+        "partition": info.partition,
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(run_dir), prefix=RUN_METADATA + ".", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -336,6 +340,7 @@ def read_run_metadata(run_dir: str | os.PathLike) -> Optional[RunInfo]:
         material_table=material_table if isinstance(material_table, str) else "",
         material_table_sha256=material_table_sha256 if isinstance(material_table_sha256, str) else "",
         conversion=provenance.ConversionRecord.from_json(raw.get("conversion")),
+        partition=partition if isinstance(partition := raw.get("partition"), str) else None,
     )
 
 
@@ -378,21 +383,39 @@ def _job_name(run_dir: Path, topas_file: str) -> str:
     return f"{study}:{field}"
 
 
-def _sbatch_argv(run_dir: Path, topas_file: str) -> List[str]:
+def as_submit_user(argv: List[str]) -> List[str]:
+    """``argv`` run as the account that submits, as ``sbatch`` is: ``runuser`` when root.
+
+    ``sinfo`` goes through this too (#146), since a partition's ``AllowGroups`` can hide it
+    from one account and show it to another.
+    """
+    submit_user = _submit_as_user(config.load().scheduler.submit_as_user)
+    if submit_user and portable.running_as_root():
+        runuser = shutil.which("runuser") or "/usr/sbin/runuser"
+        if os.path.exists(runuser):
+            return [runuser, "-u", submit_user, "--", *argv]
+    return list(argv)
+
+
+def _effective_partition(partition: Optional[str]) -> str:
+    """The partition to ask for: the one chosen, else ``[scheduler] partition``; ``""`` asks for
+    none, so SLURM's default applies."""
+    return (config.load().scheduler.partition if partition is None else partition).strip()
+
+
+def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None) -> List[str]:
     """Build the sbatch invocation for one field.
 
     Every ``[scheduler]`` string is optional: an unset partition, account, QoS, time limit or
     memory means the flag is left off entirely, so SLURM applies its own site default.  The
     optional flags go in the middle because both ends are load-bearing -- ``sbatch`` (or the
     ``runuser`` prefix) must come first, and ``--wrap`` must come last.
+
+    ``partition`` is the one chosen at submission (#146), ``""`` for SLURM's default; None
+    leaves it to ``[scheduler] partition``.
     """
     sched = config.load().scheduler
     argv: List[str] = []
-    submit_user = _submit_as_user(sched.submit_as_user)
-    if submit_user and portable.running_as_root():
-        runuser = shutil.which("runuser") or "/usr/sbin/runuser"
-        if os.path.exists(runuser):
-            argv += [runuser, "-u", submit_user, "--"]
     argv += [
         "sbatch",
         "--export=ALL",
@@ -402,7 +425,7 @@ def _sbatch_argv(run_dir: Path, topas_file: str) -> List[str]:
         f"--job-name={_job_name(run_dir, topas_file)}",
     ]
     for flag, value in (
-        ("partition", sched.partition),
+        ("partition", _effective_partition(partition)),
         ("account", sched.account),
         ("qos", sched.qos),
         ("time", sched.walltime),
@@ -411,13 +434,14 @@ def _sbatch_argv(run_dir: Path, topas_file: str) -> List[str]:
         if value.strip():
             argv.append(f"--{flag}={value.strip()}")
     argv += ["--wrap", _with_prologue(field_command(topas_file))]
-    return argv
+    return as_submit_user(argv)
 
 
-def _submit_slurm(run_dir: Path, topas_files: List[str], info: RunInfo) -> None:
+def _submit_slurm(run_dir: Path, topas_files: List[str], info: RunInfo, partition: Optional[str] = None) -> None:
     """One sbatch per field; the scheduler decides how many run concurrently."""
+    info.partition = _effective_partition(partition)
     for topas_file in topas_files:
-        result = subprocess.run(_sbatch_argv(run_dir, topas_file), capture_output=True, text=True)
+        result = subprocess.run(_sbatch_argv(run_dir, topas_file, partition), capture_output=True, text=True)
         if result.returncode == 0:
             info.fields.append(FieldJob(topas_file, result.stdout.strip().split()[-1]))
         else:
@@ -615,12 +639,14 @@ def _first_field(topas_files: List[str]) -> Optional[str]:
     return next((f for f in topas_files if Path(f).name != structure_metrics.MASK_PREPASS_FILE), None)
 
 
-def submit_run(run_dir: str | os.PathLike, topas_files: List[str]) -> RunInfo:
+def submit_run(run_dir: str | os.PathLike, topas_files: List[str], partition: Optional[str] = None) -> RunInfo:
     """Execute every field of a conversion, in the directory it was generated in.
 
     Returns a :class:`RunInfo` describing what was launched; any per-field submission
     failure is collected in ``info.errors`` rather than raised, so a partially submitted
-    run still records what did start.
+    run still records what did start.  ``partition`` is the SLURM partition chosen for the
+    run (#146), ``""`` for SLURM's default, None for ``[scheduler] partition``; the local
+    backend ignores it.
     """
     run_dir = Path(run_dir)
     backend = select_backend()
@@ -641,7 +667,7 @@ def submit_run(run_dir: str | os.PathLike, topas_files: List[str]) -> RunInfo:
             info.errors.append(f"could not set the thread count in {topas_file}: {exc}")
 
     if backend == SLURM:
-        _submit_slurm(run_dir, topas_files, info)
+        _submit_slurm(run_dir, topas_files, info, partition)
     else:
         _submit_local(run_dir, topas_files, info)
 

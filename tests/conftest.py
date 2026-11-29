@@ -16,6 +16,9 @@ def isolated_config(monkeypatch, tmp_path_factory):
     empty = tmp_path_factory.mktemp("xdg")
     monkeypatch.delenv(config.CONFIG_ENV, raising=False)
     monkeypatch.delenv("PREGDOS_DICOMEXPORT_CONFIG_DIR", raising=False)
+    # The backend too: left to "auto", it is SLURM on a machine with sbatch and local in CI,
+    # and the submit pages then differ (#146).  A test about SLURM or detection sets its own.
+    monkeypatch.setenv("PREGDOS_EXECUTOR", "local")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(empty))
     monkeypatch.setattr(config, "SYSTEM_CONFIG_PATH", empty / "absent.toml")
     config.set_config_path(None)

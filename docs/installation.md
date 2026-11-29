@@ -596,6 +596,11 @@ module load topas/4.2.3
 - **Every string is optional**, and empty means the `sbatch` flag is omitted entirely — so
   `partition`, `account`, `qos`, `walltime` and `memory` left unset let SLURM apply its own
   site defaults. Set one only when this site needs something else.
+- **The partition is chosen per run**, when the run is submitted, from the partitions `sinfo`
+  lists for the submitting account. `partition` is only preselected, and empty preselects
+  SLURM's default. `partitions = ["clinical", "short"]` limits the list, e.g. to keep a shared
+  cluster's research queues out. If `sinfo` is missing, fails or takes longer than 5 s, the run
+  goes to `partition` (or SLURM's default) as before.
 - **`cpus_per_task` matters.** Left at `0`, PregDos requests as many CPUs as the machine
   running the *web* process reports. If the partition offers fewer, SLURM rejects every field
   job at submit. The single-threaded structure-mask pre-pass always asks for 1 regardless.
