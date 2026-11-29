@@ -2124,7 +2124,8 @@ def test_a_dose_only_run_names_the_export_uids_once_it_has_been_built(client, tm
     stem = rtdose.bundle_stem(run_dir)
     plans = []
     with zipfile.ZipFile(run_dir / rtdose.bundle_name(run_dir), "w") as zf:
-        for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_F1", "Brai_MCDoseF1")):
+        zf.comment = rtdose.BUNDLE_LAYOUT
+        for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_fields", "Brain_MCDoseF")):
             plan_path = dicom_factory.write(tmp_path / f"{label}.dcm", "RTPLAN")
             plan = pydicom.dcmread(plan_path)
             plan.RTPlanLabel = label
@@ -2133,7 +2134,7 @@ def test_a_dose_only_run_names_the_export_uids_once_it_has_been_built(client, tm
             plans.append(plan)
 
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
-    for plan, folder in zip(plans, ("1_dose_plan", "2_dose_F1")):
+    for plan, folder in zip(plans, ("1_dose_plan", "2_dose_fields")):
         assert str(plan.RTPlanLabel) in body
         assert str(plan.SOPInstanceUID) in body
         assert f"{folder}/" in body
@@ -3370,8 +3371,12 @@ def test_the_results_page_says_the_export_holds_let_in_kev_per_um(client, tmp_pa
 
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
 
-    assert "It also holds dLET as plans of their own: per field and for the plan." in body
+    assert "It also holds dLET as plans of their own: the fields' dLET as one plan, and the plan dLET." in body
     assert "LET plans hold keV/µm, although Eclipse shows them as Gy" in body
+    assert "the <code>README.txt</code> lists their limitations" in body
+    # Beside the download, not only in the README: the fields plan invites Eclipse's sum (#163).
+    assert "Eclipse may add up the fields' LET and show the sum as the plan's total" in body
+    assert "For the whole plan, use the plan dLET." in body
 
 
 def test_the_results_page_of_a_run_without_let_does_not_mention_it(client, tmp_path):
