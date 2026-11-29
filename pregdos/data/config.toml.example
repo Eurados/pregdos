@@ -247,3 +247,11 @@
 ## relative electron density, are listed on the setup page but never preselected.  E.g.
 ##   eclipse_materials = { S45C_Steel = "ImplantSteel", "Titanium Alloy" = "G4_Ti" }
 # eclipse_materials = {}
+
+[export]
+
+## LET in the RTDOSE export (dLET and tLET on the setup page) is set to 0 wherever the dose is
+## below this fraction of its maximum: there, few protons reach a voxel and the LET is noise.
+## Each field's LET is masked by that field's own dose, the plan dLET by the plan dose.  0 keeps
+## every voxel.  Write it as a decimal number: 0.0, not 0.
+# let_dose_threshold = 0.02

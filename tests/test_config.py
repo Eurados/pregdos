@@ -521,3 +521,19 @@ def test_an_eclipse_material_must_map_to_a_name(write_config, value):
     write_config(f"[overrides.eclipse_materials]\nS45C_Steel = {value}\n")
     with pytest.raises(config.ConfigError, match="S45C_Steel: expected the name of a TOPAS material"):
         config.load()
+
+
+def test_the_let_dose_threshold_defaults_to_two_percent():
+    assert config.load().export.let_dose_threshold == 0.02
+
+
+@pytest.mark.parametrize("value", ["-0.01", "1.0", "2.0"])
+def test_a_let_dose_threshold_outside_zero_to_one_is_an_error(write_config, value):
+    write_config(f"[export]\nlet_dose_threshold = {value}\n")
+    with pytest.raises(config.ConfigError, match=r"\[export\] let_dose_threshold: .* is not a fraction"):
+        config.load()
+
+
+def test_a_let_dose_threshold_of_zero_keeps_every_voxel(write_config):
+    write_config("[export]\nlet_dose_threshold = 0.0\n")
+    assert config.load().export.let_dose_threshold == 0.0

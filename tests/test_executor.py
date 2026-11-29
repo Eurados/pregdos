@@ -102,6 +102,23 @@ def test_submission_records_what_the_run_was_converted_with(run_dir, monkeypatch
     assert record.config_dir == "/etc/dicomexport (--config-dir)"
 
 
+def test_the_record_comes_from_a_field_even_when_the_mask_prepass_is_submitted_first(run_dir, monkeypatch, mocker):
+    """The pre-pass has the pasted table but no dicomexport header: reading the record from it
+    left every run that scores a structure without one (#161)."""
+    from tests.test_provenance import FIELD
+
+    (run_dir / "structure_mask_prepass.txt").write_text("# PregDos RTSTRUCT mask pre-pass\n")
+    (run_dir / "topas_field01.txt").write_text(FIELD)
+    monkeypatch.setenv("PREGDOS_EXECUTOR", executor.LOCAL)
+    mocker.patch.object(executor, "start_next_local_run")
+
+    executor.submit_run(run_dir, ["structure_mask_prepass.txt", "topas_field01.txt"])
+
+    record = executor.read_run_metadata(run_dir).conversion
+    assert record is not None
+    assert record.config_dir == "/etc/dicomexport (--config-dir)"
+
+
 @pytest.mark.parametrize("backend", [executor.SLURM, executor.LOCAL])
 def test_submission_preserves_material_identity_after_file_changes(run_dir, monkeypatch, mocker, backend):
     """A field converted by dicomexport 1.x names the table with includeFile."""

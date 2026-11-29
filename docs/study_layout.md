@@ -24,12 +24,18 @@ and auto-reaped after ~30 days so stale runs do not pile up.
       topas_field01_<scorer>.csv
       structure_mask_prepass.txt
       structure_metrics.json
+      topas_field01_LETd.dcm, topas_field01_LETt.dcm
       rtdose_field<nn>.dcm, rtdose_plan.dcm
+      rtdose_dlet_field<nn>.dcm, rtdose_dlet_plan.dcm, rtdose_tlet_field<nn>.dcm
       <study>__run_<YYYYmmdd_HHMMSS>_rtdose.zip
 ```
 
 The exact files depend on selected scorers, executor backend, and whether DICOM RTDOSE export
 was requested.
+
+The `_LETd` / `_LETt` cubes and the `rtdose_*let*` exports exist only when dLET or tLET was
+ticked on the setup page (#155). Each LET cube is another 32-bit cube on the RTDOSE grid, the
+size of the dose cube.
 
 With the in-field scorer kept, each field writes a raw TOPAS dose cube, `topas_field<nn>.dcm`, on
 the RTDOSE grid. Since dicomexport 2.0 it holds 32 bits per pixel, so the low out-of-field dose is

@@ -777,6 +777,9 @@ def _setup_page(root, study_name, beam_model_name, material_table_name, form=Non
         # Checked by default on a fresh setup page; on a refusal, whatever was submitted -- the
         # form has to show the state the message is complaining about.
         keep_infield=bool(form.get("keep_infield")) if form else True,
+        score_dlet=bool(form.get("score_dlet")),
+        score_tlet=bool(form.get("score_tlet")),
+        let_dose_threshold_percent=f"{config.load().export.let_dose_threshold * 100:g}",
         # The ticked structures per scorer.  Losing them on a refusal -- e.g. of an override --
         # turned the corrected resubmission into a run without out-of-field scoring.
         scored={sc["id"]: set(getattr(form, "getlist", lambda _: [])(f"score_{sc['id']}"))
@@ -1005,6 +1008,11 @@ def run_conversion(params: ConversionParameters, selected_structures: list) -> C
         cmd += ["-f", str(params.field_nr)]
     if params.nstat is not None:
         cmd += ["-N", str(params.nstat)]
+    # LET on the dose grid, next to the in-field dose scorer (#155).
+    if params.dlet:
+        cmd += ["--dlet"]
+    if params.tlet:
+        cmd += ["--tlet"]
     cmd += [params.dicom_rel, params.output_basename]
 
     # Without a timeout a hung conversion wedges this Flask worker for good.  0 means the
@@ -1075,10 +1083,12 @@ def convert():
     if not output_basename or output_basename != raw_basename or "." in output_basename:
         flash("Invalid output basename — use letters, digits, underscores, and hyphens only.")
         return redirect(url_for("upload_files"))
-    if output_basename.lower() == rtdose.FIELD_DOSE_PREFIX.removesuffix("_field").lower():
+    if output_basename.lower().startswith(rtdose.FIELD_DOSE_PREFIX.removesuffix("_field").lower()):
         # The RTDOSE export writes rtdose_field<nn>.dcm, which is what TOPAS would name the
         # dose cube of field <nn> under this basename: the export would overwrite the cubes.
-        # Case-insensitively, since "RTDOSE" is the same file on a case-insensitive file system.
+        # Every name starting so is reserved, since the LET exports are rtdose_dlet_field<nn>.dcm
+        # and so on (#155).  Case-insensitively, since "RTDOSE" is the same file on a
+        # case-insensitive file system.
         flash(f'The output basename "{output_basename}" is reserved for the RTDOSE export; choose another.')
         return _setup_page(root, study_name, beam_model_name, material_table_name, request.form)
 
@@ -1093,6 +1103,13 @@ def convert():
         flash("Nothing would be scored, so this run could produce no results at all. "
               "Tick the in-field dose scorer to get a dose cube, or at least one quantity "
               "for one structure to get scorer results.")
+        return _setup_page(root, study_name, beam_model_name, material_table_name, request.form)
+    # LET is scored in the in-field scorer block, which `keep_infield` unticked removes whole,
+    # and the plan dLET is weighted by each field's dose cube (#155).
+    dlet, tlet = bool(request.form.get("score_dlet")), bool(request.form.get("score_tlet"))
+    if (dlet or tlet) and not scorer_config.keep_infield:
+        flash("LET needs the in-field dose scorer: the LET is scored on its grid, and the "
+              "plan dLET is weighted by each field's dose. Tick it, or untick LET.")
         return _setup_page(root, study_name, beam_model_name, material_table_name, request.form)
 
     # Material overrides (#126), checked against what the setup page offered, before anything
@@ -1125,6 +1142,8 @@ def convert():
         field_nr=None,
         nstat=nstat,
         single_batch=bool(request.form.get("single_batch")),
+        dlet=dlet,
+        tlet=tlet,
         material_overrides=material_overrides,
         materials_file=materials_file if material_overrides else None,
     )
@@ -1552,6 +1571,14 @@ def _render_results(run_dir: Path, study: str, run_id: str, status: str):
     # (structure_metrics.write_prepass_input) and survives a rerun (_clear_run_outputs keeps
     # .txt files), so it is the durable record of the selection.
     dose_only = not (run_dir / structure_metrics.MASK_PREPASS_FILE).is_file()
+    # A run that asked for LET and lacks a LET cube cannot be exported either (#155): say why
+    # next to where the button would be, as for a missing dose cube.
+    let_problem = None
+    if can_export_dose:
+        try:
+            rtdose.let_cubes(run_dir)
+        except rtdose.RTDoseError as exc:
+            let_problem = str(exc)
     html = render_template(
         "_run_results.html",
         study=study,
@@ -1565,6 +1592,10 @@ def _render_results(run_dir: Path, study: str, run_id: str, status: str):
         # call it the whole course.  Say so next to the button, not only at download time.
         missing_cubes=rtdose.missing_field_cubes(run_dir) if can_export_dose else [],
         dose_bundle_name=rtdose.bundle_name(run_dir),
+        # The LET the run scored (#155), read from its inputs, so the notes can say what the
+        # export holds before it is built.
+        dose_lets=[kind.label for kind in rtdose.let_requested(run_dir)] if can_export_dose else [],
+        let_problem=let_problem,
         # The UIDs are minted when the export is built, which happens on first download and
         # not here -- rewriting six 11M-voxel grids on a page render would stall it.  So they
         # are shown once they exist, and the page says so in the meantime.

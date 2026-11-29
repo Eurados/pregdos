@@ -662,3 +662,308 @@ def test_a_run_named_like_the_export_is_refused_before_anything_is_written(tmp_p
     assert paths == []
     assert len(warnings) == 1 and "would overwrite them" in warnings[0]
     assert {p.name: p.read_bytes() for p in run.iterdir() if not p.name.startswith(".")} == before
+
+
+# --- LET (#155) ------------------------------------------------------------------------------
+#
+# dicomexport >= 2.1 scores LET next to the dose (``--dlet``, ``--tlet``): ``Sc/LETd`` and
+# ``Sc/LETt`` in the field's input, written by TOPAS as ``<input stem>_LETd.dcm``.  The export
+# adds each as plans of their own, in keV/um stored as "Gy": no RBE, no plan scaling.
+
+#: The scorer lines dicomexport 2.1.0rc1 writes with --dlet --tlet, as far as the export reads them.
+_LET_SCORERS = {
+    "LETd": 's:Sc/LETd/Quantity                   = "ProtonLET"\ns:Sc/LETd/WeightBy                   = "Dose"\n',
+    "LETt": 's:Sc/LETt/Quantity                   = "ProtonLET"\ns:Sc/LETt/WeightBy                   = "Track"\n',
+}
+
+
+def _cube(path, values, scaling="3e-05"):
+    """A TOPAS cube on the 2x2 test grid, ``values`` as stored pixel values."""
+    cube = _clinical()
+    cube.DoseGridScaling = scaling
+    cube.PixelData = np.asarray(values, dtype="<u4").reshape(1, 2, 2).tobytes()
+    cube.save_as(path, enforce_file_format=True)
+
+
+def _with_let(run, let, scorers=("LETd", "LETt"), fields=None):
+    """Ask ``fields`` (default: all) for ``scorers`` in their inputs, and write the LET cubes.
+
+    ``let`` maps a field number to its LET in keV/um, a number or four values, stored at
+    1e-3 keV/um per unit.  A field missing from ``let`` asks for the LET but gets no cube.
+    """
+    for topas_input in sorted(run.glob("topas_field*.txt")):
+        number = int(topas_input.stem[-2:])
+        if fields is not None and number not in fields:
+            continue
+        topas_input.write_text("input\n" + "".join(_LET_SCORERS[s] for s in scorers))
+        if number in let:
+            values = np.broadcast_to(np.asarray(let[number], dtype=float), (4,))
+            for scorer in scorers:
+                _cube(run / f"{topas_input.stem}_{scorer}.dcm", np.rint(values * 1000), scaling="0.001")
+    return run
+
+
+def _let_of(ds) -> np.ndarray:
+    return ds.pixel_array.astype(float).ravel() * float(ds.DoseGridScaling)
+
+
+def test_a_field_let_is_exported_as_it_was_scored_with_no_rbe_and_no_plan_scaling(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]), {1: 2.5, 2: 4.0})
+    monkeypatch.setattr(rtdose, "_plan_scale", lambda run_dir, field_number: 7.0)
+
+    rtdose.postprocess(run)
+
+    for kind, prefix in (("dLET", "rtdose_dlet_field"), ("tLET", "rtdose_tlet_field")):
+        for number, value in ((1, 2.5), (2, 4.0)):
+            ds = pydicom.dcmread(run / f"{prefix}{number:02d}.dcm")
+            np.testing.assert_allclose(_let_of(ds), value, atol=1e-4)
+            assert ds.DoseSummationType == "BEAM"
+            assert rtdose._beam_references(ds) == (number,)
+            assert ds.DoseUnits == "GY" and ds.DoseType == "PHYSICAL"
+            assert ds.SeriesDescription == rtdose.LET_SERIES_DESCRIPTION
+            assert ds.DoseComment == f"PregDos/TOPAS field {number} {kind}: keV/um shown as Gy, not dose"
+            assert "RBE" not in ds.DoseComment
+            assert ds.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID == PLAN_UID
+    # The dose is scaled as before, and the LET cubes are not doses.
+    assert [n for n, _ in rtdose.field_cubes(run)] == [1, 2]
+    dose = pydicom.dcmread(run / "rtdose_field01.dcm")
+    np.testing.assert_allclose(_let_of(dose), 3e-05 * 7.0 * 1.1, atol=1.5e-05)   # half a dose step
+
+
+@pytest.mark.parametrize("pixels, lets, expected", [
+    ((1, 1), (1.0, 3.0), 2.0),       # equal doses: the plain mean
+    ((3, 1), (1.0, 3.0), 1.5),       # 3:1, weighted to the first field
+])
+def test_plan_dlet_is_the_dose_weighted_mean_of_the_fields(tmp_path, monkeypatch, pixels, lets, expected):
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    for number, pixel in zip((1, 2), pixels):
+        _cube(run / f"topas_field{number:02d}.dcm", [pixel] * 4)
+    _with_let(run, dict(zip((1, 2), lets)), scorers=("LETd",))
+
+    rtdose.postprocess(run)
+
+    plan = pydicom.dcmread(run / "rtdose_dlet_plan.dcm")
+    np.testing.assert_allclose(_let_of(plan), expected, atol=1e-4)
+    assert plan.DoseSummationType == "PLAN"
+    assert rtdose._beam_references(plan) == ()
+    assert plan.DoseComment == "PregDos/TOPAS plan dLET: keV/um shown as Gy, not dose"
+
+
+def test_plan_dlet_weights_by_each_fields_own_plan_scaling(tmp_path, monkeypatch):
+    """The fields' scalings differ, so they weight the mean; the RBE and fractions cancel."""
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 1.0, 2: 3.0}, scorers=("LETd",))
+    for number in (1, 2):
+        _cube(run / f"topas_field{number:02d}.dcm", [1] * 4)
+    monkeypatch.setattr(rtdose, "_plan_scale", lambda run_dir, field_number: 3.0 if field_number == 1 else 1.0)
+
+    rtdose.postprocess(run)
+
+    np.testing.assert_allclose(_let_of(pydicom.dcmread(run / "rtdose_dlet_plan.dcm")), 1.5, atol=1e-4)
+
+
+def test_the_plan_dlet_never_takes_eclipses_plan_dose_identity(tmp_path, monkeypatch):
+    clinical = [_clinical()]                     # Eclipse's plan dose: the loose plan dose keeps its UID
+    run = _with_let(_study(tmp_path, monkeypatch, clinical), {1: 2.0, 2: 2.0}, scorers=("LETd",))
+
+    rtdose.postprocess(run)
+
+    plan_dlet = pydicom.dcmread(run / "rtdose_dlet_plan.dcm")
+    assert pydicom.dcmread(run / rtdose.PLAN_DOSE_NAME).SOPInstanceUID == clinical[0].SOPInstanceUID
+    assert plan_dlet.SOPInstanceUID != clinical[0].SOPInstanceUID
+    assert plan_dlet.SeriesDescription == rtdose.LET_SERIES_DESCRIPTION
+
+
+def test_let_is_masked_where_the_dose_is_low(tmp_path, monkeypatch):
+    """Below 2 % of the maximum dose, the few protons scored make the LET noise."""
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    _cube(run / "topas_field01.dcm", [1000, 10, 1000, 1000])     # 1 % of its maximum in voxel 2
+    _cube(run / "topas_field02.dcm", [1000, 1000, 1000, 15])     # 1.5 %, in voxel 4
+    _with_let(run, {1: 5.0, 2: 5.0})
+
+    rtdose.postprocess(run)
+
+    np.testing.assert_allclose(_let_of(pydicom.dcmread(run / "rtdose_dlet_field01.dcm")), [5, 0, 5, 5], atol=1e-4)
+    np.testing.assert_allclose(_let_of(pydicom.dcmread(run / "rtdose_tlet_field02.dcm")), [5, 5, 5, 0], atol=1e-4)
+    # The plan dLET by the plan dose, in which every voxel has more than 2 %.
+    np.testing.assert_allclose(_let_of(pydicom.dcmread(run / "rtdose_dlet_plan.dcm")), 5, atol=1e-4)
+
+
+def test_a_threshold_of_zero_masks_nothing(tmp_path, monkeypatch, write_config):
+    write_config("[export]\nlet_dose_threshold = 0.0\n")
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    _cube(run / "topas_field01.dcm", [1000, 1, 1000, 1000])
+    _with_let(run, {1: 5.0, 2: 5.0}, scorers=("LETd",))
+
+    rtdose.postprocess(run)
+
+    np.testing.assert_allclose(_let_of(pydicom.dcmread(run / "rtdose_dlet_field01.dcm")), 5, atol=1e-4)
+
+
+def test_let_gets_folders_of_its_own_after_the_dose(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]), {1: 2.0, 2: 3.0})
+
+    rtdose.postprocess(run)
+    bundle = _bundle(run)
+
+    assert sorted(_members(run)) == [
+        "1_dose_plan/rtdose_plan.dcm", "1_dose_plan/rtplan.dcm",
+        "2_dose_F1/rtdose_field01.dcm", "2_dose_F1/rtplan.dcm",
+        "2_dose_F2/rtdose_field02.dcm", "2_dose_F2/rtplan.dcm",
+        "3_dLET_plan/rtdose_dlet_plan.dcm", "3_dLET_plan/rtplan.dcm",
+        "4_dLET_F1/rtdose_dlet_field01.dcm", "4_dLET_F1/rtplan.dcm",
+        "4_dLET_F2/rtdose_dlet_field02.dcm", "4_dLET_F2/rtplan.dcm",
+        "5_tLET_F1/rtdose_tlet_field01.dcm", "5_tLET_F1/rtplan.dcm",
+        "5_tLET_F2/rtdose_tlet_field02.dcm", "5_tLET_F2/rtplan.dcm",
+        "README.txt",
+    ]
+    labels = {name.split("/")[0]: str(ds.RTPlanLabel) for name, ds in bundle.items() if name.endswith("/rtplan.dcm")}
+    assert labels["3_dLET_plan"] == "Brain_MCdLET"
+    assert labels["4_dLET_F1"] == "Brai_MCdLETF1"
+    assert labels["5_tLET_F2"] == "Brai_MCtLETF2"
+    assert all(len(label) <= rtdose.PLAN_ID_MAX for label in labels.values())
+    assert len(set(labels.values())) == len(labels)
+    names = {name.split("/")[0]: str(ds.RTPlanName) for name, ds in bundle.items() if name.endswith("/rtplan.dcm")}
+    assert names["4_dLET_F1"].startswith("PregDos field 1 dLET, Brain_fin2, ")
+    assert names["3_dLET_plan"].startswith("PregDos plan dLET, Brain_fin2, ")
+
+    dlet = bundle["4_dLET_F1/rtdose_dlet_field01.dcm"]
+    assert dlet.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID == bundle["4_dLET_F1/rtplan.dcm"].SOPInstanceUID
+    assert dlet.SeriesDescription == rtdose.LET_SERIES_DESCRIPTION
+    assert "keV/um" in dlet.DoseComment
+    assert bundle["2_dose_F1/rtdose_field01.dcm"].SeriesDescription == rtdose.DOSE_SERIES_DESCRIPTION
+    np.testing.assert_allclose(_let_of(dlet), 2.0, atol=1e-4)
+
+
+def test_let_folders_are_padded_like_the_dose_folders(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=12)], beams=(1, 12)),
+                    {1: 2.0, 12: 2.0})
+
+    rtdose.postprocess(run)
+
+    folders = sorted({name.split("/")[0] for name in _members(run) if "/" in name})
+    assert folders == ["1_dose_plan", "2_dose_F01", "2_dose_F12", "3_dLET_plan",
+                       "4_dLET_F01", "4_dLET_F12", "5_tLET_F01", "5_tLET_F12"]
+    labels = {str(ds.RTPlanLabel) for name, ds in _bundle(run).items() if name.endswith("/rtplan.dcm")}
+    assert {"Bra_MCdLETF12", "Bra_MCtLETF01"} <= labels
+
+
+def test_the_readme_says_the_let_plans_are_kev_per_um(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]), {1: 2.0, 2: 3.0})
+
+    rtdose.postprocess(run)
+    readme = _readme(run)
+
+    assert "The dLET and tLET plans hold LET in keV/um, although Eclipse shows the\r\nvalues as Gy." in readme
+    assert "below 2% of its maximum" in readme
+    assert "There is no plan tLET" in readme
+    for folder, label in (("3_dLET_plan", "Brain_MCdLET"), ("5_tLET_F1", "Brai_MCtLETF1")):
+        assert f"  {folder:<11}  {label:<13}  " in readme
+
+
+def test_a_run_without_let_has_no_let_in_its_readme(tmp_path, monkeypatch):
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+
+    rtdose.postprocess(run)
+
+    assert "LET" not in _readme(run)
+    assert rtdose.let_requested(run) == []
+    assert not list(run.glob("rtdose_*let*"))
+
+
+def test_a_missing_let_cube_refuses_the_export(tmp_path, monkeypatch):
+    """A plan dLET short of a field would describe itself as the plan's, as a plan dose would."""
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 2.0}, scorers=("LETd",))
+
+    paths, warnings = rtdose.ensure_dose_export(run)
+
+    assert paths == []
+    assert len(warnings) == 1 and "dLET for field(s) 2" in warnings[0]
+    assert not list(run.glob("rtdose_*")) and not list(run.glob("*.zip"))
+
+
+@pytest.mark.parametrize("scorer, label", [("LETd", "dLET"), ("LETt", "tLET")])
+def test_let_of_only_some_fields_is_refused(tmp_path, monkeypatch, scorer, label):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 2.0}, scorers=(scorer,), fields={1})
+
+    paths, warnings = rtdose.ensure_dose_export(run)
+
+    assert paths == []
+    assert warnings == [f"only some fields score {label}, so its export would be incomplete. "
+                        f"Convert the study again."]
+
+
+def test_a_let_cube_on_another_grid_is_refused(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 2.0, 2: 2.0}, scorers=("LETt",))
+    cube = _clinical()
+    cube.Rows = 1
+    cube.PixelData = np.zeros((1, 1, 2), dtype="<u4").tobytes()
+    cube.save_as(run / "topas_field02_LETt.dcm", enforce_file_format=True)
+
+    with pytest.raises(rtdose.RTDoseError, match="field 2's tLET grid"):
+        rtdose.postprocess(run)
+
+
+@pytest.mark.parametrize("keyword, value", [
+    ("ImagePositionPatient", [-100.0, -100.0, 5.0]),
+    ("PixelSpacing", [3.0, 3.0]),
+    ("ImageOrientationPatient", [0, 1, 0, 1, 0, 0]),
+])
+def test_a_let_cube_of_the_same_shape_placed_elsewhere_is_refused(tmp_path, monkeypatch, keyword, value):
+    # Same rows, columns and frames, so only the geometry tells it apart from the dose grid.
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 2.0, 2: 2.0}, scorers=("LETd",))
+    path = run / "topas_field01_LETd.dcm"
+    cube = pydicom.dcmread(path)
+    setattr(cube, keyword, value)
+    cube.save_as(path, enforce_file_format=True)
+
+    with pytest.raises(rtdose.RTDoseError, match="field 1's dLET grid is not its dose grid"):
+        rtdose.postprocess(run)
+
+
+@pytest.mark.parametrize("threshold, shown", [(0.02, "2%"), (0.025, "2.5%"), (0.005, "0.5%")])
+def test_the_readme_gives_the_threshold_as_configured(tmp_path, monkeypatch, write_config, threshold, shown):
+    write_config(f"[export]\nlet_dose_threshold = {threshold}\n")
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 2.0, 2: 2.0}, scorers=("LETd",))
+
+    rtdose.postprocess(run)
+
+    assert f"dose is below {shown} of its maximum" in _readme(run)
+
+
+def test_exported_files_lists_the_let_exports(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]), {1: 2.0, 2: 3.0})
+
+    written = rtdose.postprocess(run)
+
+    names = [p.name for p in rtdose.exported_files(run)]
+    assert names == ["rtdose_field01.dcm", "rtdose_field02.dcm", "rtdose_plan.dcm",
+                     "rtdose_dlet_field01.dcm", "rtdose_dlet_field02.dcm", "rtdose_dlet_plan.dcm",
+                     "rtdose_tlet_field01.dcm", "rtdose_tlet_field02.dcm", rtdose.bundle_name(run)]
+    assert sorted(p.name for p in written) == sorted(names)
+    assert [kind.label for kind in rtdose.let_requested(run)] == ["dLET", "tLET"]
+
+
+@pytest.mark.parametrize("basename", ["rtdose_dlet", "RTDOSE_TLET"])
+def test_a_run_named_like_a_let_export_is_refused_before_anything_is_written(tmp_path, monkeypatch, basename):
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    for path in list(run.glob("topas_field*")):
+        path.rename(path.with_name(basename + path.name.removeprefix("topas")))
+    before = {p.name: p.read_bytes() for p in run.iterdir()}
+
+    paths, warnings = rtdose.ensure_dose_export(run)
+
+    assert paths == []
+    assert len(warnings) == 1 and "would overwrite them" in warnings[0]
+    assert {p.name: p.read_bytes() for p in run.iterdir() if not p.name.startswith(".")} == before
+
+
+def test_let_comments_fit_dicom_lo():
+    for kind in rtdose.LET_KINDS:
+        assert len(rtdose._let_comment("field 99", kind)) <= 64
+        assert len(rtdose._plan_name(f"field 99 {kind.label}", "X" * 16, "run_20261127_234016_99")) < 64

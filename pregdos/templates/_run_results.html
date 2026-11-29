@@ -99,7 +99,7 @@
       <div class="download-actions">
         <a class="btn primary" href="{{ url_for('download_report', study=study, run_id=run_id) }}">CSV</a>
         <a class="btn" href="{{ url_for('download_pdf_report', study=study, run_id=run_id) }}">PDF</a>
-        {% if can_export_dose %}
+        {% if can_export_dose and not let_problem %}
           <a class="btn"
              href="{{ url_for('download_rtdose_bundle', study=study, run_id=run_id) }}"
              title="DICOM dose export for TPS import">RTDOSE</a>
@@ -109,12 +109,15 @@
     <ul class="download-notes">
       <li><strong>CSV</strong>: raw numeric results, provenance, histories, and normalization audit fields.</li>
       <li><strong>PDF</strong>: formatted dose report for review and archiving.</li>
-      {% if can_export_dose %}
+      {% if can_export_dose and not let_problem %}
         <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — one
           folder per plan to import: the plan dose, and each field's dose as a plan of its own, in
-          Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.</li>
+          Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.{% include "_rtdose_let_note.html" %}</li>
       {% endif %}
     </ul>
+    {% if can_export_dose and let_problem %}
+      {% include "_rtdose_let_problem.html" %}
+    {% endif %}
   {% elif status in ('running', 'queued') %}
     <p>No results yet — the run is still going.</p>
   {% elif can_export_dose %}
@@ -143,6 +146,8 @@
         the exported object would still describe itself as one, so PregDos refuses to build it.
         Rerun the missing field{{ 's' if missing_cubes|length > 1 }}, then export.
       </div>
+    {% elif let_problem %}
+      {% include "_rtdose_let_problem.html" %}
     {% else %}
     <p class="hint retention-notice">
       ⚠ PregDos is under active development and validation is ongoing; results should be
@@ -163,7 +168,7 @@
     <ul class="download-notes">
       <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — one
         folder per plan to import: the plan dose, and each field's dose as a plan of its own, in
-        Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.</li>
+        Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.{% include "_rtdose_let_note.html" %}</li>
       {% if dose_only %}
         <li>No CSV or PDF report: both summarise structure scorers, and this run has none.</li>
       {% endif %}

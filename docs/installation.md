@@ -484,8 +484,9 @@ command, so an offline package upgrade requires no new service command or proxy.
 
 The sections are `[paths]` (`work_dir`, `topas_bin`, `dicomexport`, `dicomexport_timeout`,
 `dicomexport_config_dir`), `[scheduler]` (see below), `[server]` (`host`, `port`, `ssl_cert`,
-`ssl_key`), `[auth]` (see [Authentication](#authentication)), `[network]` (`update_check`), and
-`[conversion]` (`spot_mode`, `batches`; see [Spot mode](#spot-mode)).
+`ssl_key`), `[auth]` (see [Authentication](#authentication)), `[network]` (`update_check`),
+`[conversion]` (`spot_mode`, `batches`; see [Spot mode](#spot-mode)), and `[export]`
+(`let_dose_threshold`; see [LET in the RTDOSE export](usage_webgui.md#let-in-the-rtdose-export)).
 
 #### The site's dicomexport data
 

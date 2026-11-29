@@ -1,0 +1,11 @@
+{# The LET plans in the RTDOSE export (#155), after the dose's note.  `dose_lets` is the LET the
+   run scored: ["dLET"], ["tLET"], ["dLET", "tLET"], or empty.  There is no plan tLET. #}
+{%- if dose_lets %}
+  It also holds {{ dose_lets | join(" and ") }} as plans of their own:
+  {%- if dose_lets == ["dLET"] %} per field and for the plan.
+  {%- elif "dLET" in dose_lets %} per field, and dLET also for the plan.
+  {%- else %} per field.
+  {%- endif %}
+  <strong>LET plans hold keV/µm, although Eclipse shows them as Gy</strong>. They count protons only,
+  as mass LET in each voxel's own material, not in water, and are set to 0 where the dose is low.
+{%- endif %}

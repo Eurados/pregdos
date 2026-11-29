@@ -133,6 +133,9 @@ For a minimal completed run with the head phantom:
    statistical uncertainty. For meaningful results, use a production history count appropriate
    to the study, and leave Single batch unticked. If a field has too few histories for its ten
    batches, the conversion page says so and how many it needs.
+5. Optionally tick **Dose-averaged LET** and/or **Track-averaged LET** under **In-field LET**,
+   to add LET to the RTDOSE export (see [LET in the RTDOSE export](#let-in-the-rtdose-export)).
+   Both need the in-field dose scorer, and each adds to the run time.
 
 ### Material overrides
 
@@ -240,9 +243,12 @@ come with a plan dose for the same plan:
 ```text
 <study>__<run id>_rtdose/
   README.txt
-  1_dose_plan/          rtplan.dcm, rtdose_plan.dcm       <Plan ID>_MCDose
-  2_dose_F1/            rtplan.dcm, rtdose_field01.dcm    <Plan ID>_MCDoseF1
-  2_dose_F2/            ...
+  1_dose_plan/   rtplan.dcm, rtdose_plan.dcm          <Plan ID>_MCDose
+  2_dose_F1/     rtplan.dcm, rtdose_field01.dcm       <Plan ID>_MCDoseF1
+  2_dose_F2/     ...
+  3_dLET_plan/   rtplan.dcm, rtdose_dlet_plan.dcm     <Plan ID>_MCdLET      with dLET
+  4_dLET_F1/     rtplan.dcm, rtdose_dlet_field01.dcm  <Plan ID>_MCdLETF1    with dLET
+  5_tLET_F1/     rtplan.dcm, rtdose_tlet_field01.dcm  <Plan ID>_MCtLETF1    with tLET
 ```
 
 Each folder's `rtplan.dcm` is an unapproved copy of the plan with new UIDs, and its dose
@@ -253,6 +259,33 @@ make room for the tag, and the plan name carries the full ID and the run. Before
 run of the same plan, delete the previous plans in Eclipse, since their Plan IDs are the same.
 The created Plan IDs and UIDs are shown next to the download once the export exists, which is
 the first time it is downloaded.
+
+### LET in the RTDOSE export
+
+With **Dose-averaged LET** (dLET) or **Track-averaged LET** (tLET) ticked on the setup page,
+dicomexport adds TOPAS's `ProtonLET` scorer next to the in-field dose (`--dlet`, `--tlet`), and
+the export adds the LET as plans of their own, in the folders shown above. Read them with care:
+
+- **keV/µm, shown as Gy.** Eclipse loads only dose, so the LET is stored in an RTDOSE that says
+  Gy. The values are LET in keV/µm, with no RBE, plan scaling or fractions applied. The series is
+  named `PregDos TOPAS LET in keV/um - not dose`, and each object's DoseComment says the same.
+- **Protons only, mass LET in the voxel's own material.** TOPAS scores the LET of protons,
+  primary and secondary, as the stopping power divided by the density of the voxel's material:
+  keV/µm at 1 g/cm³, not LET in water. It depends on the dose grid's voxel size. dicomexport's
+  README has the details.
+- **Masked where the dose is low.** Where few protons reach a voxel, the LET is noise, with
+  single steps up to ~100 keV/µm. The export sets LET to 0 where the dose is below 2 % of its
+  maximum: each field's LET by that field's dose, the plan dLET by the plan dose. The fraction is
+  `[export] let_dose_threshold` in config.toml.
+- **Plan dLET** is the dose-weighted mean of the fields' dLET, voxel by voxel:
+  `Σ D_f · dLET_f / Σ D_f`, with `D_f` each field's dose as exported. TOPAS weights a field's
+  dLET by the energy its protons and their electrons deposit, so weighting by the dose of all
+  particles is an approximation.
+- **No plan tLET.** Combining the fields' tLET would need the proton fluence of each field,
+  which is not scored, so tLET is exported per field only.
+
+The loose `rtdose_dlet_*.dcm` and `rtdose_tlet_*.dcm` files, like the dose ones, reference the
+clinical plan, for Import Dosegrid.
 
 The **Files** table lists generated TOPAS inputs, logs, scorer CSV files, DICOM dose files, and
 metadata files from the run directory.
