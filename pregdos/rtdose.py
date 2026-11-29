@@ -665,7 +665,8 @@ def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
     """The README's disclaimer on the LET plans, or nothing when the run has none.
 
     The limitations are those of TOPAS's ProtonLET scorer as dicomexport's README lists them
-    (OpenTOPAS 4.2.3), plus what the export does: the mask and the plan dLET (#155, #163).
+    (OpenTOPAS 4.2.3; the scorer's source is unchanged in 4.3.0), plus what the export does:
+    the mask and the plan dLET (#155, #163).
     """
     if not lets:
         return ""

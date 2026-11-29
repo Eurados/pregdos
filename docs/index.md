@@ -17,7 +17,7 @@ scorer results as an HTML table, CSV export, PDF report, and optional DICOM RTDO
 
 ## Runtime Requirements
 
-PregDos requires OpenTOPAS 4.2.3 or newer. Older OpenTOPAS/TOPAS builds can corrupt
+PregDos requires OpenTOPAS 4.2.3 or newer; 4.3.0 is recommended. Older OpenTOPAS/TOPAS builds can corrupt
 multithreaded scorer statistics and are blocked when detected.
 
 For local use, TOPAS must be available on the same machine that runs the webserver. In the

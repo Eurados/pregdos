@@ -9,7 +9,7 @@
 #   runtime        — lean final image combining both + webserver
 #
 # Useful build args:
-#   OPENTOPAS_IMAGE   default pregdos-base-opentopas-v4.2.3
+#   OPENTOPAS_IMAGE   default pregdos-base-opentopas-v4.3.0 (v4.2.3 also works)
 #   SLURM_VERSION     default 25.11.4
 #   PREGDOS_VERSION   optional override for pregdos package version
 #
@@ -17,7 +17,7 @@
 #   docker build -t pregdos -f docker/pregdos/Dockerfile .
 
 # ── Stage 1: OpenTOPAS (pre-built, no compilation) ────────────────────────────
-ARG OPENTOPAS_IMAGE=pregdos-base-opentopas-v4.2.3
+ARG OPENTOPAS_IMAGE=pregdos-base-opentopas-v4.3.0
 FROM ${OPENTOPAS_IMAGE} AS topas-builder
 RUN printf "%s\n" "${TOPAS_VERSION:-unknown}" > /tmp/TOPAS_VERSION
 RUN printf "%s\n" "${GEANT4_VERSION:-unknown}" > /tmp/GEANT4_VERSION
@@ -66,7 +66,7 @@ ENV PATH=${APPDIR}/TOPAS/OpenTOPAS-install/bin:${PATH}
 # Runtime deps for TOPAS + SLURM + webserver
 # TODO: trim this list once we know exactly what's needed
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    # TOPAS/Geant4 runtime — OpenTOPAS v4.2.3 uses Qt6
+    # TOPAS/Geant4 runtime — OpenTOPAS v4.2.3 and v4.3.0 use Qt6
     libexpat1 libgl1 libglu1-mesa libxt6 libxmu6 \
     libqt6core6 libqt6gui6 libqt6opengl6 libqt6openglwidgets6 libqt6widgets6 \
     # SLURM runtime

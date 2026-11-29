@@ -3,7 +3,7 @@
 PregDos can run either directly on a workstation with OpenTOPAS installed, or inside the
 combined Docker image that contains OpenTOPAS, SLURM, and the Flask webserver.
 
-PregDos requires OpenTOPAS 4.2.3 or newer. Older TOPAS/OpenTOPAS builds are not supported
+PregDos requires OpenTOPAS 4.2.3 or newer; 4.3.0 is recommended. Older TOPAS/OpenTOPAS builds are not supported
 because they can corrupt multithreaded scorer statistics: scorer `Sum` may become
 `NaN`, and `Standard_Deviation` can be silently underestimated.
 
@@ -17,7 +17,7 @@ SLURM is not required: if `sbatch` is unavailable, PregDos uses its local FIFO e
 - Linux or macOS; on Windows, use WSL2 or Docker. Gunicorn does not run natively on Windows.
 - Python 3.11 or newer. (On RHEL 9 the system `python3` is 3.9 — install the `python3.11`
   AppStream package and build the venv with it.)
-- A working OpenTOPAS 4.2.3+ installation.
+- A working OpenTOPAS 4.2.3+ installation (4.3.0 recommended).
 - Geant4 data files available to TOPAS.
 - `git`, because `dicomexport` is installed from a GitHub tag.
 
@@ -589,7 +589,7 @@ cpus_per_task = 16
 submit_as_user = ""
 prologue = """
 . /etc/profile.d/modules.sh
-module load topas/4.2.3
+module load topas/4.3.0
 """
 ```
 
@@ -663,8 +663,8 @@ other accounts can read.
 The published image is the simplest way to run the full stack:
 
 ```bash
-docker pull ghcr.io/eurados/pregdos:latest-topas4.2.3
-docker run --rm -it --hostname localhost -p 5000:5000 ghcr.io/eurados/pregdos:latest-topas4.2.3
+docker pull ghcr.io/eurados/pregdos:latest-topas4.3.0
+docker run --rm -it --hostname localhost -p 5000:5000 ghcr.io/eurados/pregdos:latest-topas4.3.0
 ```
 
 Open http://localhost:5000.
@@ -679,7 +679,7 @@ mkdir -p "$PWD/pregdos_uploads"
 docker run --rm -it --hostname localhost -p 5000:5000 \
   -v "$PWD/pregdos_uploads:/home/slurm/pregdos_uploads" \
   -e PREGDOS_WORK_DIR=/home/slurm/pregdos_uploads \
-  ghcr.io/eurados/pregdos:latest-topas4.2.3
+  ghcr.io/eurados/pregdos:latest-topas4.3.0
 ```
 
 To use the site's own beam models, tables and range shifters rather than the examples shipped
@@ -690,12 +690,12 @@ the container's own dicomexport, then replace the examples in it with the site's
 mkdir -p "$PWD/dicomexport_config"
 docker run --rm --entrypoint dicomexport \
   -v "$PWD/dicomexport_config:/etc/dicomexport" \
-  ghcr.io/eurados/pregdos:latest-topas4.2.3 --init-config /etc/dicomexport
+  ghcr.io/eurados/pregdos:latest-topas4.3.0 --init-config /etc/dicomexport
 
 docker run --rm -it --hostname localhost -p 5000:5000 \
   -v "$PWD/dicomexport_config:/etc/dicomexport:ro" \
   -e PREGDOS_DICOMEXPORT_CONFIG_DIR=/etc/dicomexport \
-  ghcr.io/eurados/pregdos:latest-topas4.2.3
+  ghcr.io/eurados/pregdos:latest-topas4.3.0
 ```
 
 See [The site's dicomexport data](#the-sites-dicomexport-data).
@@ -741,10 +741,10 @@ The web UI tells users how many days a run is kept; keep that in sync with
 
 The combined PregDos image reuses a pre-built OpenTOPAS base image.
 
-First build the supported OpenTOPAS base:
+First build the OpenTOPAS base (4.3.0; `docker/opentopas/4.2.3/` builds 4.2.3):
 
 ```bash
-docker build -t pregdos-base-opentopas-v4.2.3 -f docker/opentopas/4.2.3/Dockerfile .
+docker build -t pregdos-base-opentopas-v4.3.0 -f docker/opentopas/4.3.0/Dockerfile .
 ```
 
 Then build the combined image:

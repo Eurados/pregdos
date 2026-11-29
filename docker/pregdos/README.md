@@ -11,14 +11,15 @@ pre-built OpenTOPAS image. Build that first, then build this one.
 ## Step 1 — Build the OpenTOPAS base image
 
 ```bash
-docker build -t pregdos-base-opentopas-v4.2.3 -f docker/opentopas/4.2.3/Dockerfile .
+docker build -t pregdos-base-opentopas-v4.3.0 -f docker/opentopas/4.3.0/Dockerfile .
 ```
 
 This takes ~35 minutes (Geant4 compile + dataset download). Subsequent builds
 use the Docker layer cache unless `GEANT4_VERSION` changes.
 
-PregDos requires OpenTOPAS 4.2.3 or newer. Older TOPAS/OpenTOPAS builds are
-unsupported because they can corrupt multithreaded scorer statistics (issue #49).
+PregDos requires OpenTOPAS 4.2.3 or newer; 4.3.0 is recommended, and is what the
+pregdos build uses by default. Older TOPAS/OpenTOPAS builds are unsupported because they
+can corrupt multithreaded scorer statistics (issue #49).
 
 ## Step 2 — Build the combined pregdos image
 
@@ -38,7 +39,7 @@ To point the pregdos build at a custom supported OpenTOPAS base image:
 
 ```bash
 docker build -t pregdos -f docker/pregdos/Dockerfile . \
-    --build-arg OPENTOPAS_IMAGE=pregdos-base-opentopas-v4.2.3
+    --build-arg OPENTOPAS_IMAGE=pregdos-base-opentopas-v4.2.3   # e.g. to stay on 4.2.3
 ```
 
 ## Run
