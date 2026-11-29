@@ -238,22 +238,22 @@ alone: the CSV and PDF summarise structure scorers and would be empty reports.
 
 The RTDOSE download is `<study>__<run id>_rtdose.zip` and unpacks to a folder of the same name.
 It holds one folder per plan for Eclipse's DICOM Import, because Eclipse drops field doses that
-come with a plan dose for the same plan:
+come with a plan dose for the same plan. The plan dose is one plan, and the fields' doses are
+another:
 
 ```text
 <study>__<run id>_rtdose/
   README.txt
-  1_dose_plan/   rtplan.dcm, rtdose_plan.dcm          <Plan ID>_MCDose
-  2_dose_F1/     rtplan.dcm, rtdose_field01.dcm       <Plan ID>_MCDoseF1
-  2_dose_F2/     ...
-  3_dLET_plan/   rtplan.dcm, rtdose_dlet_plan.dcm     <Plan ID>_MCdLET      with dLET
-  4_dLET_F1/     rtplan.dcm, rtdose_dlet_field01.dcm  <Plan ID>_MCdLETF1    with dLET
-  5_tLET_F1/     rtplan.dcm, rtdose_tlet_field01.dcm  <Plan ID>_MCtLETF1    with tLET
+  1_dose_plan/    rtplan.dcm, rtdose_plan.dcm                      <Plan ID>_MCDose
+  2_dose_fields/  rtplan.dcm, rtdose_field01.dcm, ...              <Plan ID>_MCDoseF
+  3_dLET_plan/    rtplan.dcm, rtdose_dlet_plan.dcm                 <Plan ID>_MCdLET   with dLET
+  4_dLET_fields/  rtplan.dcm, rtdose_dlet_field01.dcm, ...         <Plan ID>_MCdLETF  with dLET
+  5_tLET_fields/  rtplan.dcm, rtdose_tlet_field01.dcm, ...         <Plan ID>_MCtLETF  with tLET
 ```
 
-Each folder's `rtplan.dcm` is an unapproved copy of the plan with new UIDs, and its dose
-references that copy. `F<n>` is the field's BeamNumber, zero-padded once a field is numbered 10
-or more. The Plan IDs stay within 13 characters: Eclipse reserves the rest of DICOM's 16 for a
+Each folder's `rtplan.dcm` is an unapproved copy of the plan with new UIDs, and its doses
+reference that copy. In a `*_fields/` folder, each field's dose is attached to its beam. The
+README lists the fields by BeamNumber and beam name. The Plan IDs stay within 13 characters: Eclipse reserves the rest of DICOM's 16 for a
 running number and cuts the ID on the first edit. So the end of the Eclipse Plan ID is cut to
 make room for the tag, and the plan name carries the full ID and the run. Before importing a new
 run of the same plan, delete the previous plans in Eclipse, since their Plan IDs are the same.
@@ -264,25 +264,33 @@ the first time it is downloaded.
 
 With **Dose-averaged LET** (dLET) or **Track-averaged LET** (tLET) ticked on the setup page,
 dicomexport adds TOPAS's `ProtonLET` scorer next to the in-field dose (`--dlet`, `--tlet`), and
-the export adds the LET as plans of their own, in the folders shown above. Read them with care:
+the export adds the LET as plans of their own, in the folders shown above. They are estimates,
+not for RBE or other modelling, and the bundle's `README.txt` lists their limitations for
+whoever imports them. Read them with care:
 
 - **keV/µm, shown as Gy.** Eclipse loads only dose, so the LET is stored in an RTDOSE that says
   Gy. The values are LET in keV/µm, with no RBE, plan scaling or fractions applied. The series is
   named `PregDos TOPAS LET in keV/um - not dose`, and each object's DoseComment says the same.
 - **Protons only, mass LET in the voxel's own material.** TOPAS scores the LET of protons,
   primary and secondary, as the stopping power divided by the density of the voxel's material:
-  keV/µm at 1 g/cm³, not LET in water. It depends on the dose grid's voxel size. dicomexport's
-  README has the details.
+  close to the LET in water in soft tissue and lung, about 10 % lower in bone, and not the LET
+  in the tissue itself (that is the value times the density). TOPAS looks up the stopping power at each step's starting
+  energy, not its mean energy (Cortés-Giraldo and Carabe 2015), and steps end at voxel
+  boundaries, so the LET depends on the dose grid's voxel size. It is worst for stopping
+  protons: TOPAS covers a proton's last ~100 µm in one or two long steps, each scored at the LET
+  of its start energy (15–30 keV/µm), so dLET is too low at the distal edge. dicomexport's README has the details.
 - **Masked where the dose is low.** Where few protons reach a voxel, the LET is noise, with
   single steps up to ~100 keV/µm. The export sets LET to 0 where the dose is below 2 % of its
   maximum: each field's LET by that field's dose, the plan dLET by the plan dose. The fraction is
   `[export] let_dose_threshold` in config.toml.
 - **Plan dLET** is the dose-weighted mean of the fields' dLET, voxel by voxel:
-  `Σ D_f · dLET_f / Σ D_f`, with `D_f` each field's dose as exported. TOPAS weights a field's
-  dLET by the energy its protons and their electrons deposit, so weighting by the dose of all
-  particles is an approximation.
+  `Σ D_f · dLET_f / Σ D_f`, with `D_f` each field's dose to water as exported. Within a field,
+  TOPAS weights by the energy its protons and their electrons lose in the voxel's own material,
+  so the combination mixes dose to water with dose to medium: an approximation.
 - **No plan tLET.** Combining the fields' tLET would need the proton fluence of each field,
-  which is not scored, so tLET is exported per field only.
+  which is not scored, so tLET is exported for the fields only.
+- **No sums.** Eclipse may add up the fields of `4_dLET_fields` or `5_tLET_fields` and show the
+  sum as the plan's total. A sum of LETs is not a LET; for the plan, use `3_dLET_plan`.
 
 The loose `rtdose_dlet_*.dcm` and `rtdose_tlet_*.dcm` files, like the dose ones, reference the
 clinical plan, for Import Dosegrid.

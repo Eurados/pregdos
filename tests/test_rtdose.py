@@ -358,34 +358,38 @@ def test_bundle_has_one_folder_per_eclipse_plan(tmp_path, monkeypatch):
 
     assert sorted(_members(run)) == [
         "1_dose_plan/rtdose_plan.dcm", "1_dose_plan/rtplan.dcm",
-        "2_dose_F1/rtdose_field01.dcm", "2_dose_F1/rtplan.dcm",
-        "2_dose_F2/rtdose_field02.dcm", "2_dose_F2/rtplan.dcm",
+        "2_dose_fields/rtdose_field01.dcm", "2_dose_fields/rtdose_field02.dcm", "2_dose_fields/rtplan.dcm",
         "README.txt",
     ]
-    folders = {"1_dose_plan": "rtdose_plan.dcm", "2_dose_F1": "rtdose_field01.dcm",
-               "2_dose_F2": "rtdose_field02.dcm"}
-    copies = {folder: bundle[f"{folder}/rtplan.dcm"] for folder in folders}
-    doses = {folder: bundle[f"{folder}/{name}"] for folder, name in folders.items()}
+    copies = {folder: bundle[f"{folder}/rtplan.dcm"] for folder in ("1_dose_plan", "2_dose_fields")}
+    doses = {"plan": bundle["1_dose_plan/rtdose_plan.dcm"],
+             1: bundle["2_dose_fields/rtdose_field01.dcm"], 2: bundle["2_dose_fields/rtdose_field02.dcm"]}
 
-    # Every folder is a plan of its own: its own copy, and its dose references that copy.
-    assert len({ds.SOPInstanceUID for ds in copies.values()}) == 3
+    # Every folder is a plan of its own: its own copy, and its doses reference that copy.
+    assert len({ds.SOPInstanceUID for ds in copies.values()}) == 2
     assert PLAN_UID not in {ds.SOPInstanceUID for ds in copies.values()}
-    for folder in folders:
-        assert copies[folder].file_meta.MediaStorageSOPInstanceUID == copies[folder].SOPInstanceUID
-        assert [int(b.BeamNumber) for b in copies[folder].IonBeamSequence] == [1, 2]
-        assert doses[folder].ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID == copies[folder].SOPInstanceUID
-    assert len({ds.SeriesInstanceUID for ds in doses.values()}) == 3
+    for copy_of_plan in copies.values():
+        assert copy_of_plan.file_meta.MediaStorageSOPInstanceUID == copy_of_plan.SOPInstanceUID
+        assert [int(b.BeamNumber) for b in copy_of_plan.IonBeamSequence] == [1, 2]
+    referenced = {key: ds.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID for key, ds in doses.items()}
+    assert referenced == {"plan": copies["1_dose_plan"].SOPInstanceUID,
+                          1: copies["2_dose_fields"].SOPInstanceUID, 2: copies["2_dose_fields"].SOPInstanceUID}
+    # One series per folder, so the fields' doses are one series of the one plan (#163).
+    assert doses[1].SeriesInstanceUID == doses[2].SeriesInstanceUID != doses["plan"].SeriesInstanceUID
 
-    assert rtdose._beam_references(doses["2_dose_F1"]) == (1,)
-    assert rtdose._beam_references(doses["2_dose_F2"]) == (2,)
-    assert rtdose._beam_references(doses["1_dose_plan"]) == ()
-    assert doses["1_dose_plan"].DoseSummationType == "PLAN"
+    # The fields' doses share the plan, each attached to its own beam.
+    assert rtdose._beam_references(doses[1]) == (1,)
+    assert rtdose._beam_references(doses[2]) == (2,)
+    assert {doses[1].DoseSummationType, doses[2].DoseSummationType} == {"BEAM"}
+    assert rtdose._beam_references(doses["plan"]) == ()
+    assert doses["plan"].DoseSummationType == "PLAN"
 
     # New objects, not the loose ones again: Eclipse would take them for the same doses.
     loose = [*loose_fields.values(), loose_plan]
     assert not {ds.SOPInstanceUID for ds in doses.values()} & {ds.SOPInstanceUID for ds in loose}
     assert {ds.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID for ds in loose} == {PLAN_UID}
-    np.testing.assert_array_equal(doses["1_dose_plan"].pixel_array, loose_plan.pixel_array)
+    np.testing.assert_array_equal(doses["plan"].pixel_array, loose_plan.pixel_array)
+    np.testing.assert_array_equal(doses[2].pixel_array, loose_fields[2].pixel_array)
 
 
 def test_bundle_is_named_after_the_study_and_run_and_unpacks_to_that_name(tmp_path, monkeypatch):
@@ -423,11 +427,11 @@ def test_plan_copies_are_new_unapproved_plans_with_tagged_ids(tmp_path, monkeypa
     bundle = _bundle(run)
 
     # Brain_fin2 is cut to make room for the tag within 13 characters; the dangling _ goes too.
-    assert [bundle[f"{f}/rtplan.dcm"].RTPlanLabel for f in ("1_dose_plan", "2_dose_F1", "2_dose_F2")] \
-        == ["Brain_MCDose", "Brai_MCDoseF1", "Brai_MCDoseF2"]
+    assert [bundle[f"{f}/rtplan.dcm"].RTPlanLabel for f in ("1_dose_plan", "2_dose_fields")] \
+        == ["Brain_MCDose", "Brain_MCDoseF"]
     assert bundle["1_dose_plan/rtplan.dcm"].RTPlanName == "PregDos plan dose, Brain_fin2, run"
-    assert bundle["2_dose_F2/rtplan.dcm"].RTPlanName == "PregDos field 2 dose, Brain_fin2, run"
-    for folder in ("1_dose_plan", "2_dose_F1"):
+    assert bundle["2_dose_fields/rtplan.dcm"].RTPlanName == "PregDos field doses, Brain_fin2, run"
+    for folder in ("1_dose_plan", "2_dose_fields"):
         copy_of_plan = bundle[f"{folder}/rtplan.dcm"]
         assert copy_of_plan.SeriesInstanceUID != clinical_plan.SeriesInstanceUID
         assert copy_of_plan.ApprovalStatus == "UNAPPROVED"
@@ -437,9 +441,9 @@ def test_plan_copies_are_new_unapproved_plans_with_tagged_ids(tmp_path, monkeypa
 
 @pytest.mark.parametrize("eclipse_id, tag, expected", [
     ("SW_PcsV3", "MCDose", "SW_Pcs_MCDose"),
-    ("SW_PcsV3", "MCDoseF1", "SW_P_MCDoseF1"),
+    ("SW_PcsV3", "MCDoseF", "SW_Pc_MCDoseF"),
     ("Wendi", "MCDose", "Wendi_MCDose"),
-    ("AB_CDEF", "MCDoseF12", "AB_MCDoseF12"),        # the cut leaves "AB_"; the _ goes
+    ("ABCD_EF", "MCDoseF", "ABCD_MCDoseF"),          # the cut leaves "ABCD_"; the _ goes
     ("", "MCDose", "PLAN_MCDose"),
 ])
 def test_plan_id_keeps_the_tag_whole_within_eclipses_thirteen_characters(eclipse_id, tag, expected):
@@ -453,25 +457,17 @@ def test_a_tag_that_leaves_no_room_is_refused():
 
 
 def test_the_longest_plan_name_fits_dicom_lo():
-    name = rtdose._plan_name("field 12 dose", "SixteenCharsLong", "run_20261127_234016_2")
+    name = rtdose._plan_name("field doses", "SixteenCharsLong", "run_20261127_234016_2")
     assert len(name) <= 64 and name.endswith("run_20261127_234016_2")
 
 
-def test_field_numbers_are_padded_only_when_a_field_number_has_two_digits(tmp_path, monkeypatch):
+def test_a_field_numbered_12_joins_the_fields_plan_on_its_beam(tmp_path, monkeypatch):
     run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=12)], beams=(1, 12))
     rtdose.postprocess(run)
     bundle = _bundle(run)
 
-    assert bundle["2_dose_F01/rtplan.dcm"].RTPlanLabel == "Bra_MCDoseF01"
-    assert bundle["2_dose_F12/rtplan.dcm"].RTPlanLabel == "Bra_MCDoseF12"
-
-
-def test_a_beam_that_was_not_exported_does_not_widen_the_field_numbers(tmp_path, monkeypatch):
-    """A setup beam numbered 10 must not turn three treatment fields into F01..F03."""
-    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)], plan_beams=(1, 2, 10))
-    rtdose.postprocess(run)
-
-    assert {name.split("/")[0] for name in _bundle(run) if name.startswith("2_dose_F")} == {"2_dose_F1", "2_dose_F2"}
+    assert bundle["2_dose_fields/rtplan.dcm"].RTPlanLabel == "Brain_MCDoseF"
+    assert rtdose._beam_references(bundle["2_dose_fields/rtdose_field12.dcm"]) == (12,)
 
 
 def test_a_cube_numbered_like_no_beam_of_the_plan_is_refused(tmp_path, monkeypatch):
@@ -488,9 +484,9 @@ def test_readme_names_every_folder_and_its_plan_id(tmp_path, monkeypatch):
     readme = _readme(run)
 
     assert "\r\n" in readme
-    for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_F1", "Brai_MCDoseF1"),
-                          ("2_dose_F2", "Brai_MCDoseF2")):
+    for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_fields", "Brain_MCDoseF")):
         assert any(folder in line and label in line for line in readme.splitlines())
+    assert "The fields, by BeamNumber:\r\n    1  F1\r\n    2  F2\r\n" in readme
     assert "13 characters" in readme
     assert "delete the previous plans" in readme
 
@@ -540,6 +536,42 @@ def test_an_export_by_an_earlier_pregdos_is_built_again(tmp_path, monkeypatch, f
     assert "1_dose_plan/rtplan.dcm" in _bundle(run)
 
 
+def test_a_bundle_in_an_older_layout_is_built_again(tmp_path, monkeypatch):
+    """A bundle of one plan per field, as PregDos built it before #163, has the current name but
+    not the current layout: the next download must not hand it out again (Codex review of
+    #163), and the results page must not list its plans as what an import creates."""
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    (run / rtdose.PLAN_DOSE_NAME).write_bytes(b"old plan dose")
+    stem = rtdose.bundle_stem(run)
+    with zipfile.ZipFile(run / rtdose.bundle_name(run), "w") as zf:
+        zf.writestr(f"{stem}/2_dose_F1/rtplan.dcm", b"old plan copy")
+    assert rtdose.import_identity(run) is None
+
+    paths, warnings = rtdose.ensure_dose_export(run)
+
+    assert warnings == []
+    assert run / rtdose.bundle_name(run) in paths
+    assert "2_dose_fields/rtplan.dcm" in _members(run)
+    assert not any(name.startswith("2_dose_F1/") for name in _members(run))
+    with zipfile.ZipFile(run / rtdose.bundle_name(run)) as zf:
+        assert zf.comment == rtdose.BUNDLE_LAYOUT
+    assert [p["folder"] for p in rtdose.import_identity(run) or []] == ["1_dose_plan", "2_dose_fields"]
+
+
+def test_a_current_bundle_is_not_built_again(tmp_path, monkeypatch):
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    rtdose.ensure_dose_export(run)
+    built = (run / rtdose.bundle_name(run)).stat().st_mtime_ns
+
+    def rebuild(*args, **kwargs):
+        raise AssertionError("built again")
+    monkeypatch.setattr(rtdose, "postprocess", rebuild)
+    paths, warnings = rtdose.ensure_dose_export(run)
+
+    assert warnings == [] and run / rtdose.bundle_name(run) in paths
+    assert (run / rtdose.bundle_name(run)).stat().st_mtime_ns == built
+
+
 def test_a_failed_export_leaves_no_bundle(tmp_path, monkeypatch):
     """The bundle's presence is what says the export finished, so a half-written one must not
     remain under its name."""
@@ -564,8 +596,7 @@ def test_import_identity_names_every_plan_the_import_creates(tmp_path, monkeypat
 
     assert rtdose.import_identity(run) == [
         {"folder": folder, "plan_label": label, "plan_uid": str(bundle[f"{folder}/rtplan.dcm"].SOPInstanceUID)}
-        for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_F1", "Brai_MCDoseF1"),
-                              ("2_dose_F2", "Brai_MCDoseF2"))
+        for folder, label in (("1_dose_plan", "Brain_MCDose"), ("2_dose_fields", "Brain_MCDoseF"))
     ]
 
 
@@ -585,7 +616,7 @@ def test_every_dose_is_named_for_all_and_says_which_it_is(tmp_path, monkeypatch)
 
     assert len({ds.SeriesInstanceUID for ds in (fields[1], fields[2], plan)}) == 1
     for doses in ([fields[1], fields[2], plan],
-                  [bundle["2_dose_F1/rtdose_field01.dcm"], bundle["2_dose_F2/rtdose_field02.dcm"],
+                  [bundle["2_dose_fields/rtdose_field01.dcm"], bundle["2_dose_fields/rtdose_field02.dcm"],
                    bundle["1_dose_plan/rtdose_plan.dcm"]]):
         assert {ds.SeriesDescription for ds in doses} == {rtdose.DOSE_SERIES_DESCRIPTION}
         assert [ds.DoseComment.split(":")[0] for ds in doses] == [
@@ -670,7 +701,7 @@ def test_a_run_named_like_the_export_is_refused_before_anything_is_written(tmp_p
 # ``Sc/LETt`` in the field's input, written by TOPAS as ``<input stem>_LETd.dcm``.  The export
 # adds each as plans of their own, in keV/um stored as "Gy": no RBE, no plan scaling.
 
-#: The scorer lines dicomexport 2.1.0rc1 writes with --dlet --tlet, as far as the export reads them.
+#: The scorer lines dicomexport 2.1.0 writes with --dlet --tlet, as far as the export reads them.
 _LET_SCORERS = {
     "LETd": 's:Sc/LETd/Quantity                   = "ProtonLET"\ns:Sc/LETd/WeightBy                   = "Dose"\n',
     "LETt": 's:Sc/LETt/Quantity                   = "ProtonLET"\ns:Sc/LETt/WeightBy                   = "Track"\n',
@@ -808,57 +839,91 @@ def test_let_gets_folders_of_its_own_after_the_dose(tmp_path, monkeypatch):
 
     assert sorted(_members(run)) == [
         "1_dose_plan/rtdose_plan.dcm", "1_dose_plan/rtplan.dcm",
-        "2_dose_F1/rtdose_field01.dcm", "2_dose_F1/rtplan.dcm",
-        "2_dose_F2/rtdose_field02.dcm", "2_dose_F2/rtplan.dcm",
+        "2_dose_fields/rtdose_field01.dcm", "2_dose_fields/rtdose_field02.dcm", "2_dose_fields/rtplan.dcm",
         "3_dLET_plan/rtdose_dlet_plan.dcm", "3_dLET_plan/rtplan.dcm",
-        "4_dLET_F1/rtdose_dlet_field01.dcm", "4_dLET_F1/rtplan.dcm",
-        "4_dLET_F2/rtdose_dlet_field02.dcm", "4_dLET_F2/rtplan.dcm",
-        "5_tLET_F1/rtdose_tlet_field01.dcm", "5_tLET_F1/rtplan.dcm",
-        "5_tLET_F2/rtdose_tlet_field02.dcm", "5_tLET_F2/rtplan.dcm",
+        "4_dLET_fields/rtdose_dlet_field01.dcm", "4_dLET_fields/rtdose_dlet_field02.dcm", "4_dLET_fields/rtplan.dcm",
+        "5_tLET_fields/rtdose_tlet_field01.dcm", "5_tLET_fields/rtdose_tlet_field02.dcm", "5_tLET_fields/rtplan.dcm",
         "README.txt",
     ]
     labels = {name.split("/")[0]: str(ds.RTPlanLabel) for name, ds in bundle.items() if name.endswith("/rtplan.dcm")}
-    assert labels["3_dLET_plan"] == "Brain_MCdLET"
-    assert labels["4_dLET_F1"] == "Brai_MCdLETF1"
-    assert labels["5_tLET_F2"] == "Brai_MCtLETF2"
+    assert labels == {"1_dose_plan": "Brain_MCDose", "2_dose_fields": "Brain_MCDoseF",
+                      "3_dLET_plan": "Brain_MCdLET", "4_dLET_fields": "Brain_MCdLETF",
+                      "5_tLET_fields": "Brain_MCtLETF"}
     assert all(len(label) <= rtdose.PLAN_ID_MAX for label in labels.values())
-    assert len(set(labels.values())) == len(labels)
     names = {name.split("/")[0]: str(ds.RTPlanName) for name, ds in bundle.items() if name.endswith("/rtplan.dcm")}
-    assert names["4_dLET_F1"].startswith("PregDos field 1 dLET, Brain_fin2, ")
+    assert names["4_dLET_fields"].startswith("PregDos field dLET, Brain_fin2, ")
     assert names["3_dLET_plan"].startswith("PregDos plan dLET, Brain_fin2, ")
 
-    dlet = bundle["4_dLET_F1/rtdose_dlet_field01.dcm"]
-    assert dlet.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID == bundle["4_dLET_F1/rtplan.dcm"].SOPInstanceUID
-    assert dlet.SeriesDescription == rtdose.LET_SERIES_DESCRIPTION
-    assert "keV/um" in dlet.DoseComment
-    assert bundle["2_dose_F1/rtdose_field01.dcm"].SeriesDescription == rtdose.DOSE_SERIES_DESCRIPTION
-    np.testing.assert_allclose(_let_of(dlet), 2.0, atol=1e-4)
+    copy_uid = bundle["4_dLET_fields/rtplan.dcm"].SOPInstanceUID
+    for number, expected in ((1, 2.0), (2, 3.0)):
+        dlet = bundle[f"4_dLET_fields/rtdose_dlet_field{number:02d}.dcm"]
+        assert dlet.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID == copy_uid
+        assert rtdose._beam_references(dlet) == (number,)
+        assert dlet.SeriesDescription == rtdose.LET_SERIES_DESCRIPTION
+        assert dlet.DoseComment.startswith(f"PregDos/TOPAS field {number} dLET")
+        np.testing.assert_allclose(_let_of(dlet), expected, atol=1e-4)
+    assert bundle["2_dose_fields/rtdose_field01.dcm"].SeriesDescription == rtdose.DOSE_SERIES_DESCRIPTION
+    series = {folder: {ds.SeriesInstanceUID for name, ds in bundle.items()
+                       if name.startswith(folder) and not name.endswith("/rtplan.dcm")}
+              for folder in labels}
+    assert all(len(uids) == 1 for uids in series.values())
+    assert len(set.union(*series.values())) == len(labels)
 
 
-def test_let_folders_are_padded_like_the_dose_folders(tmp_path, monkeypatch):
-    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=12)], beams=(1, 12)),
-                    {1: 2.0, 12: 2.0})
-
-    rtdose.postprocess(run)
-
-    folders = sorted({name.split("/")[0] for name in _members(run) if "/" in name})
-    assert folders == ["1_dose_plan", "2_dose_F01", "2_dose_F12", "3_dLET_plan",
-                       "4_dLET_F01", "4_dLET_F12", "5_tLET_F01", "5_tLET_F12"]
-    labels = {str(ds.RTPlanLabel) for name, ds in _bundle(run).items() if name.endswith("/rtplan.dcm")}
-    assert {"Bra_MCdLETF12", "Bra_MCtLETF01"} <= labels
-
-
-def test_the_readme_says_the_let_plans_are_kev_per_um(tmp_path, monkeypatch):
+def test_the_readme_carries_the_let_disclaimer(tmp_path, monkeypatch):
     run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]), {1: 2.0, 2: 3.0})
 
     rtdose.postprocess(run)
     readme = _readme(run)
 
-    assert "The dLET and tLET plans hold LET in keV/um, although Eclipse shows the\r\nvalues as Gy." in readme
-    assert "below 2% of its maximum" in readme
-    assert "There is no plan tLET" in readme
-    for folder, label in (("3_dLET_plan", "Brain_MCdLET"), ("5_tLET_F1", "Brai_MCtLETF1")):
-        assert f"  {folder:<11}  {label:<13}  " in readme
+    assert "LET: READ THIS BEFORE USING THE dLET OR tLET PLANS\r\n" in readme
+    # The scorer's limitations first, most severe first; then what Eclipse makes of the plans.
+    topas, eclipse = readme.split("Known TOPAS LET scoring issues:\r\n")[1].split("\r\nEclipse:\r\n")
+    assert [line.split(":")[0] for line in topas.split("\r\n") if line.startswith("- ")] == [
+        "- Stopping protons", "- Voxel size", "- Noise", "- Mass LET", "- Protons only", "- Plan dLET",
+        "- dLET and tLET", "- There is no plan tLET"]
+    assert [line.split(":")[0] for line in eclipse.split("\r\n") if line.startswith("- ")] == ["- Units", "- Sums"]
+    flat = " ".join(readme.split())
+    for caveat in ("They can only be regarded as estimates, and should NOT be used for modelling",
+                   "LET in keV/um, although Eclipse labels them Gy",
+                   "Eclipse may add up the fields in 4_dLET_fields and 5_tLET_fields",
+                   "A sum of LETs is not a LET. For the whole plan, use 3_dLET_plan.",
+                   "Heavier fragments (deuterons, alphas, ...) are left out",
+                   "It is not the LET in the tissue itself",
+                   "not at its mean energy over the step",
+                   "below 2% of its maximum",
+                   "No statistical uncertainty is given for LET",
+                   "it mixes dose to water with dose to medium",
+                   "There is no plan tLET"):
+        assert caveat in flat
+    for folder, label in (("3_dLET_plan", "Brain_MCdLET"), ("5_tLET_fields", "Brain_MCtLETF")):
+        assert f"  {folder:<13}  {label:<13}  " in readme
+
+
+def test_a_tlet_only_readme_points_to_no_plan_let(tmp_path, monkeypatch):
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)]),
+                    {1: 2.0, 2: 3.0}, scorers=("LETt",))
+
+    rtdose.postprocess(run)
+    flat = " ".join(_readme(run).split())
+
+    assert "add up the fields in 5_tLET_fields" in flat
+    assert "There is no plan tLET (below)." in flat
+    assert "3_dLET_plan" not in flat and "Plan dLET" not in flat
+
+
+def test_the_readme_fits_old_windows_editors(tmp_path, monkeypatch, write_config):
+    write_config("[export]\nlet_dose_threshold = 0.0125\n")
+    run = _with_let(_study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=12)], beams=(1, 12)),
+                    {1: 2.0, 12: 3.0})
+
+    rtdose.postprocess(run)
+    raw = _readme(run)
+
+    assert raw.isascii()
+    lines = raw.split("\r\n")
+    assert "\n" not in "".join(lines)            # every line ends in CRLF, none in a bare LF
+    assert max(len(line) for line in lines) <= 79
 
 
 def test_a_run_without_let_has_no_let_in_its_readme(tmp_path, monkeypatch):
@@ -933,7 +998,7 @@ def test_the_readme_gives_the_threshold_as_configured(tmp_path, monkeypatch, wri
 
     rtdose.postprocess(run)
 
-    assert f"dose is below {shown} of its maximum" in _readme(run)
+    assert f"dose is below {shown} of its maximum" in " ".join(_readme(run).split())
 
 
 def test_exported_files_lists_the_let_exports(tmp_path, monkeypatch):

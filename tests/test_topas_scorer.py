@@ -327,7 +327,7 @@ def test_scorer_config_from_form_no_grid():
     assert config.grid is None
 
 
-#: The in-field scorer block dicomexport 2.1.0rc1 writes with --dlet --tlet, verbatim (#155).
+#: The in-field scorer block dicomexport 2.1.0 writes with --dlet --tlet, verbatim (#155).
 _INFIELD_BLOCK_LET = """\
 s:Sc/Dose/Quantity                   = "DoseToWater"
 b:Sc/Dose/PreCalculateStoppingPowerRatios = "True"

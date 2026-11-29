@@ -24,7 +24,8 @@ itself are ours.
 
 For a run with N fields this writes **N+1** files: one ``BEAM`` dose per field, plus the summed
 ``PLAN`` dose -- the latter being what clinical staff actually review for QA.  The same doses
-go into the Eclipse import bundle, one folder per Eclipse plan (:func:`postprocess`, #158).
+go into the Eclipse import bundle, one folder per Eclipse plan: the plan dose, and all field
+doses together (:func:`postprocess`, #158, #163).
 
 A run that scored LET (dicomexport ``--dlet`` / ``--tlet``) also gets each field's LET and the
 plan dLET, the same way (:data:`LET_KINDS`, #155): keV/um stored in an RTDOSE that says Gy,
@@ -43,6 +44,7 @@ from __future__ import annotations
 import copy
 import io
 import re
+import textwrap
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -68,6 +70,11 @@ FIELD_DOSE_PREFIX = "rtdose_field"
 PLAN_DOSE_NAME = "rtdose_plan.dcm"
 #: Ends the bundle's name, ``<study>__<run id>_rtdose.zip`` (:func:`bundle_name`).
 BUNDLE_SUFFIX = "_rtdose"
+#: The bundle's layout, in its zip comment.  A bundle without this one was built by an earlier
+#: PregDos -- one plan per field before #163 -- and is built again on the next download
+#: (:func:`ensure_dose_export`), rather than handed out in the old layout.  Change it with the
+#: layout or the README.
+BUNDLE_LAYOUT = b"PregDos RTDOSE bundle, layout 3 (#163)"
 #: Bundle names of earlier PregDos versions: the flat bundle of #125, and before it the one
 #: holding the original RTPLAN and the plan dose only.  Deleted when the export is rebuilt.
 _FORMER_BUNDLE_NAMES = ("rtdose_eclipse_import.zip", "rtdose_plan_eclipse_import.zip")
@@ -75,19 +82,20 @@ _FORMER_BUNDLE_NAMES = ("rtdose_eclipse_import.zip", "rtdose_plan_eclipse_import
 #: ``.lock``.  A dot-file, so the run's file list does not show it.
 EXPORT_LOCK_NAME = ".rtdose_export"
 
-# The bundle's layout (#158).  Eclipse's DICOM Import drops field doses that come with a plan
-# dose for the same plan, and refuses field doses for a plan that already has a plan dose.  So
-# each folder is one Eclipse plan: its own copy of the RTPLAN (:func:`plan_copy`) and the doses
-# referencing that copy.  The plan dose is one plan; each field's dose is a plan of its own.
+# The bundle's layout (#158, #163).  Eclipse's DICOM Import drops field doses that come with a
+# plan dose for the same plan, and refuses field doses for a plan that already has a plan dose.
+# So each folder is one Eclipse plan: its own copy of the RTPLAN (:func:`plan_copy`) and the
+# doses referencing that copy.  The plan dose is one plan; the field doses, each attached to its
+# beam, are another, as the import users asked (#163).
 #: The RTPLAN copy in every folder.
 PLAN_COPY_NAME = "rtplan.dcm"
 README_NAME = "README.txt"
 PLAN_DOSE_FOLDER = "1_dose_plan"
-#: A field's folder is this and its number, ``2_dose_F1``: one folder per plan, every one at
-#: the top so each is a click away, the shared ``2_`` grouping them after the plan dose.
-FIELD_DOSE_FOLDER_PREFIX = "2_dose_F"
+#: The folder of the field doses: one plan, one dose per field.  Every folder sits at the top,
+#: so each is a click away.
+FIELD_DOSE_FOLDER = "2_dose_fields"
 #: Plan ID tags, appended as ``<Eclipse Plan ID>_<tag>`` (:func:`plan_id`).  ``MC`` for Monte
-#: Carlo, so the copy is not taken for the Eclipse plan; ``F<n>`` is the field's BeamNumber.
+#: Carlo, so the copy is not taken for the Eclipse plan; ``F`` for the fields.
 PLAN_DOSE_TAG = "MCDose"
 FIELD_DOSE_TAG = "MCDoseF"
 #: The longest Plan ID PregDos writes.  DICOM allows 16 characters (``RTPlanLabel`` is SH),
@@ -120,9 +128,9 @@ class LetKind:
     label: str
     #: The loose files, ``rtdose_dlet_field01.dcm``; under the reserved ``rtdose`` basename.
     loose_prefix: str
-    #: The folder prefix of one field's plan in the bundle, ``4_dLET_F``.
-    field_folder_prefix: str
-    #: The Plan ID tag of one field's plan, completed by its BeamNumber.
+    #: The bundle folder of the fields' LET, one plan, ``4_dLET_fields``.
+    field_folder: str
+    #: The Plan ID tag of that plan, ``MCdLETF``.
     field_tag: str
     #: The plan's LET, or None where the fields' LET cannot be combined from what is scored.
     plan_name: Optional[str] = None
@@ -136,15 +144,15 @@ class LetKind:
 #: Plan dLET is the dose-weighted mean of the fields' dLET (:func:`_write_doses`).  There is no
 #: plan tLET: it weights by proton fluence, which is not scored (#155).
 LET_KINDS = (
-    LetKind("LETd", "dLET", "rtdose_dlet_field", "4_dLET_F", "MCdLETF",
+    LetKind("LETd", "dLET", "rtdose_dlet_field", "4_dLET_fields", "MCdLETF",
             plan_name="rtdose_dlet_plan.dcm", plan_folder="3_dLET_plan", plan_tag="MCdLET"),
-    LetKind("LETt", "tLET", "rtdose_tlet_field", "5_tLET_F", "MCtLETF"),
+    LetKind("LETt", "tLET", "rtdose_tlet_field", "5_tLET_fields", "MCtLETF"),
 )
 
 
 #: The most of the study name the bundle's name carries.  Study names have no length cap of
 #: their own, and the bundle's name has to fit a file system's 255 bytes -- with ``.zip.partial``
-#: while it is written -- and, unpacked twice over (``<stem>/<stem>/2_dose_F1/...``), Windows'
+#: while it is written -- and, unpacked twice over (``<stem>/<stem>/2_dose_fields/...``), Windows'
 #: 260-character paths.  64 leaves the whole name near 110 characters.
 BUNDLE_STUDY_MAX = 64
 
@@ -175,8 +183,8 @@ def plan_id(eclipse_id: str, tag: str) -> str:
     """``<Eclipse Plan ID>_<tag>`` within :data:`PLAN_ID_MAX` characters, the tag kept whole.
 
     The tag is what tells the plans apart, so the Eclipse Plan ID gives way: its end is cut,
-    and a separator left dangling by the cut goes too: ``AB_CDEF`` with ``MCDoseF12`` leaves
-    room for ``AB_``, giving ``AB_MCDoseF12``.
+    and a separator left dangling by the cut goes too: ``ABCD_EF`` with ``MCDoseF`` leaves
+    room for ``ABCD_``, giving ``ABCD_MCDoseF``.
     The plan name carries the full Eclipse Plan ID (:func:`_plan_name`).
     """
     suffix = "_" + tag
@@ -558,7 +566,7 @@ def _for_plan_copy(ds: Dataset, copy_of_plan: Dataset, series_uid: str, comment:
 
 
 class _Bundle:
-    """The Eclipse import bundle while it is written: one folder per Eclipse plan (#158).
+    """The Eclipse import bundle while it is written: one folder per Eclipse plan (#158, #163).
 
     Everything sits in one root folder named like the zip (:func:`bundle_stem`), so the zip
     unpacks to a folder of the same name.
@@ -568,23 +576,30 @@ class _Bundle:
         self.zf, self.stem, self.plan, self.run_id = zf, stem, plan, run_id
         #: ``(folder, Plan ID, what it holds)`` per folder, for the README.
         self.rows: List[Tuple[str, str, str]] = []
+        #: The plan copy and the series of each folder written so far.
+        self._folders: Dict[str, Tuple[Dataset, str]] = {}
 
-    def add_plan(self, folder: str, tag: str, what: str, holds: str, name: str, ds: Dataset,
-                 let: Optional[LetKind] = None) -> None:
-        """One folder: a new copy of the plan, and ``ds`` referencing it.
+    def add(self, folder: str, tag: str, plan_what: str, holds: str, name: str, ds: Dataset,
+            what: str, let: Optional[LetKind] = None) -> None:
+        """``ds`` into ``folder``, referencing the folder's copy of the plan.
 
-        Each folder's dose is a series of its own: in Eclipse every folder is its own plan.
-        ``what`` ("plan", "field 1") goes into the DoseComment and the plan name, ``holds``
-        into the README.  ``let`` marks a LET export, not a dose.
+        The first dose of a folder makes its plan copy, whose plan name says ``plan_what``
+        ("plan dose", "field doses"), and its README row, ``holds``.  Later doses join that copy
+        and its series: the fields' doses are one Eclipse plan, each dose attached to its beam.
+        ``ds`` is written at once, so a folder never holds every field's cube in memory.
+        ``what`` ("plan", "field 1") goes into the DoseComment; ``let`` marks a LET export.
         """
         if let is None:
-            plan_what, comment, description = f"{what} dose", _dose_comment(what), DOSE_SERIES_DESCRIPTION
+            comment, description = _dose_comment(what), DOSE_SERIES_DESCRIPTION
         else:
-            plan_what, comment, description = f"{what} {let.label}", _let_comment(what, let), LET_SERIES_DESCRIPTION
-        copy_of_plan = plan_copy(self.plan, tag, plan_what, self.run_id)
-        self._write(f"{folder}/{PLAN_COPY_NAME}", copy_of_plan)
-        self._write(f"{folder}/{name}", _for_plan_copy(ds, copy_of_plan, generate_uid(), comment, description))
-        self.rows.append((folder, str(copy_of_plan.RTPlanLabel), holds))
+            comment, description = _let_comment(what, let), LET_SERIES_DESCRIPTION
+        if folder not in self._folders:
+            copy_of_plan = plan_copy(self.plan, tag, plan_what, self.run_id)
+            self._write(f"{folder}/{PLAN_COPY_NAME}", copy_of_plan)
+            self._folders[folder] = (copy_of_plan, generate_uid())
+            self.rows.append((folder, str(copy_of_plan.RTPlanLabel), holds))
+        copy_of_plan, series_uid = self._folders[folder]
+        self._write(f"{folder}/{name}", _for_plan_copy(ds, copy_of_plan, series_uid, comment, description))
 
     def add_readme(self, text: str) -> None:
         # CRLF: the bundle is opened on Windows workstations.
@@ -596,26 +611,36 @@ class _Bundle:
         self.zf.writestr(f"{self.stem}/{name}", buffer.getvalue())
 
 
-def _readme(run_dir: Path, plan: Dataset, fields: int, fractions: int,
+def _readme(run_dir: Path, plan: Dataset, fields: Sequence[Tuple[int, Optional[str]]], fractions: int,
             rows: List[Tuple[str, str, str]], lets: Sequence[LetKind] = (), threshold: float = 0.0) -> str:
-    """What the bundle holds and how to import it, for whoever unpacks it."""
+    """What the bundle holds and how to import it, for whoever unpacks it.
+
+    ``fields`` is ``(BeamNumber, beam name)`` per exported field.  Within 79 columns, written
+    with CRLF (:meth:`_Bundle.add_readme`), and ASCII but for the beam names, which are the
+    plan's: it is read on old Windows PCs.
+    """
     width = max(len(folder) for folder, _, _ in rows)
     table = "\n".join(f"  {folder:<{width}}  {label:<{PLAN_ID_MAX}}  {holds}" for folder, label, holds in rows)
+    beams = "\n".join(f"  {number:>3}  {name}" if name else f"  {number:>3}" for number, name in fields)
     eclipse_id = str(getattr(plan, "RTPlanLabel", "") or "PLAN")
     return f"""\
 PregDos dose export for Eclipse's DICOM Import
 
   Study:  {run_dir.parent.name}
   Run:    {run_dir.name}
-  Plan:   {eclipse_id}, {fields} field(s), {fractions} fraction(s)
+  Plan:   {eclipse_id}, {len(fields)} field(s), {fractions} fraction(s)
   Built:  {datetime.now():%Y-%m-%d %H:%M}
 
 Import each folder below as its own plan.  Eclipse drops field doses that come
 with a plan dose for the same plan, so every folder carries its own copy of the
-plan (unapproved, with new UIDs), and its dose references that copy.
+plan (unapproved, with new UIDs), and its doses reference that copy.  In a
+folder of fields, each field's dose is attached to its beam.
 
   {"Folder":<{width}}  {"Plan ID":<{PLAN_ID_MAX}}  Holds
 {table}
+
+The fields, by BeamNumber:
+{beams}
 
 MC = Monte Carlo (TOPAS).  Doses are Gy(RBE) = physical dose x {PROTON_RBE}, for the
 whole course.
@@ -629,31 +654,99 @@ these Plan IDs in Eclipse.
 """
 
 
+#: The README's width: old Windows editors do not wrap.
+_README_WIDTH = 79
+#: A number and the unit after it, which the README's wrapping keeps together.
+_NUMBER_UNIT = re.compile(r"(\d) (um|mm|MeV|keV/um)\b")
+
+
 def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
-    """The README's paragraph on the LET plans, or nothing when the run has none."""
+    """The README's disclaimer on the LET plans, or nothing when the run has none.
+
+    The limitations are those of TOPAS's ProtonLET scorer as dicomexport's README lists them
+    (OpenTOPAS 4.2.3), plus what the export does: the mask and the plan dLET (#155, #163).
+    """
     if not lets:
         return ""
-    labels = " and ".join(kind.label for kind in lets)
-    text = f"""
-The {labels} plans hold LET in keV/um, although Eclipse shows the
-values as Gy.  They are not doses: no RBE, no fractions.  TOPAS scores the LET
-of protons only, as mass LET in each voxel's own material, not in water.
-"""
-    if threshold > 0:
-        text += f"""LET is set to 0 where the dose is below {threshold * 100:g}% of its maximum: a field's
-LET by that field's dose, the plan dLET by the plan dose.
-"""
+    plan_kinds = [kind for kind in lets if kind.plan_name]
+    folders = " and ".join(kind.field_folder for kind in lets)
+    if plan_kinds:
+        whole_plan = f"For the whole plan, use {plan_kinds[0].plan_folder}."
     else:
-        text += """LET is not masked, so it is noise where little dose is deposited.
-"""
-    if any(kind.plan_name for kind in lets):
-        text += """The plan dLET is the dose-weighted mean of the fields' dLET.
-"""
+        whole_plan = "There is no plan tLET (below)."
+    if threshold > 0:
+        mask = (f"LET is set to 0 where the dose is below {threshold * 100:g}% of its maximum: "
+                f"a field's LET by that field's dose, the plan dLET by the plan dose. Noise "
+                f"remains near that edge.")
+    else:
+        mask = "LET is not masked, so expect such values wherever there is little dose."
+    # Most severe first, as estimated: the stopping protons and the voxel-size bias are
+    # systematic and largest where the LET is high; the noise is masked in part; the mass LET
+    # is close to water's except in bone.  Geant4's option 4 EM physics (TOPAS's default)
+    # limits a proton's step to 0.1 R + 45 um (2 - 50 um / R) at residual range R, and to R
+    # below 50 um (G4EmStandardPhysics_option4), so the last ~100 um take one or two steps; the
+    # step that reaches R deposits all of the energy left (G4VEnergyLossProcess::AlongStepDoIt).
+    topas = [
+        "Stopping protons: TOPAS covers a proton's last ~100 um (about 2 MeV in water) in "
+        "one or two long steps, the last of which takes it to rest. Each is scored at the "
+        "LET of its start energy, 15-30 keV/um, though the LET rises to about 80 keV/um as "
+        "the proton stops. Where many protons stop, these steps carry "
+        "most of the weight, so the dLET is too low there: at the distal edge and just "
+        "behind the Bragg peak, where it matters most.",
+        "Voxel size: TOPAS looks up the stopping power at the proton's energy at the start "
+        "of each step, not at its mean energy over the step. Steps end at voxel boundaries, "
+        "so the LET depends on the dose grid: it comes out lower in larger voxels, most of "
+        "all near the end of range, where the stopping power rises steeply. The mean step "
+        "energy would be robust across voxel sizes (Cortes-Giraldo and Carabe, Phys. Med. "
+        "Biol. 60 (2015) 2645).",
+        "Noise: where few protons arrive, out of field and beyond the end of range, a "
+        "voxel's LET rests on a few steps. A step that starts at a low energy, such as the "
+        "short remainder after a proton's last long step, or a slow proton set free by a "
+        "nuclear interaction, is scored near the Bragg peak's maximum LET, so single voxels "
+        f"reach about 90-100 keV/um. This is the opposite of the biases above, and only where "
+        f"the dose is low. {mask} No statistical uncertainty is given for LET.",
+        "Mass LET: the value is the stopping power divided by the density of the voxel's "
+        "own material. In soft tissue and lung it is close to the LET in water; in bone it "
+        "is about 10% lower. It is not the LET in the tissue itself, which is this value "
+        "times the density (about 4 times lower in lung).",
+        "Protons only: TOPAS scores the steps of primary and secondary protons. Heavier "
+        "fragments (deuterons, alphas, ...) are left out.",
+    ]
+    if plan_kinds:
+        topas.append("Plan dLET: the dose-weighted mean of the fields' dLET, weighted by each "
+                     "field's dose to water. Within a field, TOPAS weights by the protons' "
+                     "energy loss in the voxel's own material, so the combination is not "
+                     "clean: it mixes dose to water with dose to medium. Treat it as an "
+                     "approximation.")
+    topas.append("dLET and tLET: dLET weights each proton step's LET by its energy loss (its "
+                 "deposit and its electrons'), tLET by its length. dLET is normally the higher "
+                 "of the two, and reacts more to the slow protons at the distal edge.")
     if any(not kind.plan_name for kind in lets):
-        text += """There is no plan tLET: combining the fields' tLET needs the proton fluence,
-which is not scored.
-"""
-    return text
+        topas.append("There is no plan tLET: combining the fields' tLET needs the proton "
+                     "fluence, which is not scored.")
+    eclipse = [
+        "Units: the values are LET in keV/um, although Eclipse labels them Gy. They are not "
+        "doses: no RBE, no plan scaling, no fractions.",
+        f"Sums: Eclipse may add up the fields in {folders} and show the sum as the plan's "
+        f"total. A sum of LETs is not a LET. {whole_plan}",
+    ]
+    title = "LET: READ THIS BEFORE USING THE " + " OR ".join(kind.label for kind in lets) + " PLANS"
+    intro = ("The LET plans come from TOPAS's built-in ProtonLET scorer, which has known "
+             "limitations. They can only be regarded as estimates, and should NOT be used for "
+             "modelling, RBE or otherwise. Expect them to differ from the LET of other Monte "
+             "Carlo codes and planning systems, for the reasons below.")
+
+    def listed(bullets: List[str]) -> str:
+        # A number keeps its unit on its line: the space between them is held by a no-break
+        # space while wrapping, which textwrap does not break at, and is ASCII again after.
+        return "\n".join(
+            textwrap.fill(_NUMBER_UNIT.sub("\\1\u00a0\\2", b), _README_WIDTH, initial_indent="- ",
+                          subsequent_indent="  ", break_on_hyphens=False).replace("\u00a0", " ")
+            for b in bullets)
+
+    return (f"\n{title}\n{'-' * len(title)}\n{textwrap.fill(intro, _README_WIDTH)}\n\n"
+            f"Known TOPAS LET scoring issues:\n{listed(topas)}\n\n"
+            f"Eclipse:\n{listed(eclipse)}\n")
 
 
 def import_identity(run_dir: str | Path) -> Optional[List[dict]]:
@@ -669,6 +762,9 @@ def import_identity(run_dir: str | Path) -> Optional[List[dict]]:
     unreadable file has to read as "no identity to show" rather than as a 500.
     """
     path = Path(run_dir) / bundle_name(run_dir)
+    if not _bundle_is_current(path):
+        # An older layout's plans are not what the next download imports.
+        return None
     try:
         plans = []
         with zipfile.ZipFile(path) as zf:
@@ -722,7 +818,7 @@ def ensure_dose_export(run_dir: str | Path) -> Tuple[List[Path], List[str]]:
         # The bundle is written last, under a temporary name, so its presence means the whole
         # export finished.  Anything less -- an interrupted export, or one by an earlier
         # PregDos under a former bundle name (_FORMER_BUNDLE_NAMES) -- is built again.
-        if (run_dir / PLAN_DOSE_NAME).is_file() and (run_dir / bundle_name(run_dir)).is_file():
+        if (run_dir / PLAN_DOSE_NAME).is_file() and _bundle_is_current(run_dir / bundle_name(run_dir)):
             return exported_files(run_dir), []
 
         if not field_cubes(run_dir):
@@ -731,6 +827,18 @@ def ensure_dose_export(run_dir: str | Path) -> Tuple[List[Path], List[str]]:
             return postprocess(run_dir), []
         except Exception as exc:  # noqa: BLE001 - a bad DICOM must not take down the results page
             return [], [str(exc)]
+
+
+def _bundle_is_current(path: Path) -> bool:
+    """Whether ``path`` is a whole bundle in the current layout (:data:`BUNDLE_LAYOUT`).
+
+    Absent, unreadable or older all read as "build it again".
+    """
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return zf.comment == BUNDLE_LAYOUT
+    except Exception:  # noqa: BLE001 - absent, truncated or not a zip all mean the same here
+        return False
 
 
 def _overwritten_inputs(run_dir: Path, cubes: list[tuple[int, Path]]) -> list[str]:
@@ -798,8 +906,8 @@ def postprocess(run_dir: str | Path) -> List[Path]:
 
     fractions = results.planned_fractions(plan_path) or 1
     # dicomexport >= 1.5.0 names each cube after the DICOM BeamNumber.  Each field dose
-    # references its beam, and its plan's ID carries the number, so a cube whose number is
-    # not a beam of the plan cannot be exported.  An element that is present but empty reads
+    # references its beam, so a cube whose number is not a beam of the plan cannot be
+    # exported.  An element that is present but empty reads
     # back as None, which `hasattr` would wave through and `int()` would then choke on -- the
     # same guard `results.beam_names` already applies.
     plan_beams = getattr(plan, "IonBeamSequence", None) or getattr(plan, "BeamSequence", None) or []
@@ -833,9 +941,11 @@ def postprocess(run_dir: str | Path) -> List[Path]:
     try:
         bundle = _Bundle(zf, stem, pydicom.dcmread(plan_path), run_dir.name)
         written += _write_doses(run_dir, cubes, templates, plan, fractions, series_uid,
-                                results.beam_names(plan_path), bundle, lets, threshold)
-        bundle.add_readme(_readme(run_dir, plan, len(cubes), fractions, bundle.rows,
+                                bundle, lets, threshold)
+        names = results.beam_names(plan_path)
+        bundle.add_readme(_readme(run_dir, plan, [(n, names.get(n)) for n, _ in cubes], fractions, bundle.rows,
                                   [kind for kind in LET_KINDS if kind in lets], threshold))
+        zf.comment = BUNDLE_LAYOUT
         zf.close()
         partial_bundle.replace(bundle_path)
     finally:
@@ -870,28 +980,25 @@ def _mask_low_dose(let: np.ndarray, dose: np.ndarray, threshold: float) -> np.nd
 
 
 def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[Dataset],
-                 plan: Dataset, fractions: int, series_uid: str, names: dict,
+                 plan: Dataset, fractions: int, series_uid: str,
                  bundle: _Bundle, lets: Optional[Dict[LetKind, List[Tuple[int, Path]]]] = None,
                  threshold: float = 0.0) -> List[Path]:
     """Write each field dose and the plan dose, loose and into the bundle; the loose paths.
 
-    The fields' folders and Plan IDs carry the BeamNumber, zero-padded to the widest number
-    among the exported fields: ``F1``..``F9``, and ``F01``..``F12`` once a field is numbered 10
-    or more.  Setup beams and unexported beams don't widen it.
+    The field doses go into one folder and plan, each dose attached to its beam (#163).
 
-    ``lets`` adds each field's LET as a plan of its own, the same way (#155), and a plan dLET:
+    ``lets`` adds the fields' LET as a plan of its own, the same way (#155), and a plan dLET:
     ``sum_f D_f dLET_f / sum_f D_f``, voxel by voxel, ``D_f`` the field's dose as exported.  The
     weights are the plan-scaled doses, because each field's scaling differs; the RBE and the
     fractions are common to all and cancel.  TOPAS weights a field's dLET by the energy its
-    protons and their electrons deposit, so weighting by the dose of all particles is the
-    approximation here.  Each field's LET is masked by its own dose, the plan's by the plan
+    protons and their electrons deposit in the voxel's own material, so weighting by the dose
+    to water of all particles is the approximation here.  Each field's LET is masked by its own dose, the plan's by the plan
     dose, after combining (:func:`_mask_low_dose`).
     """
     lets = lets or {}
     written: List[Path] = []
     total: Optional[np.ndarray] = None
     cube: Optional[Dataset] = None
-    width = len(str(max(number for number, _ in cubes)))
     let_paths = {kind: dict(entries) for kind, entries in lets.items()}
     # The dose-weighted sum, for each LET with a plan export.
     let_sums: Dict[LetKind, np.ndarray] = {}
@@ -918,11 +1025,8 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
         out = run_dir / f"{FIELD_DOSE_PREFIX}{field_number:02d}.dcm"
         ds.save_as(out, enforce_file_format=True)
         written.append(out)
-        n = f"{field_number:0{width}d}"
-        name = names.get(field_number)
-        beam = f"field {field_number} (BeamNumber {field_number}" + (f', "{name}")' if name else ")")
-        bundle.add_plan(f"{FIELD_DOSE_FOLDER_PREFIX}{n}", f"{FIELD_DOSE_TAG}{n}", what, f"dose of {beam}",
-                        out.name, ds)
+        bundle.add(FIELD_DOSE_FOLDER, FIELD_DOSE_TAG, "field doses", "the dose of each field",
+                   out.name, ds, what)
 
         for kind, by_field in let_paths.items():
             let = _read_let(by_field[field_number], cube, field_number, kind)
@@ -935,8 +1039,8 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
             out = run_dir / f"{kind.loose_prefix}{field_number:02d}.dcm"
             ds.save_as(out, enforce_file_format=True)
             written.append(out)
-            bundle.add_plan(f"{kind.field_folder_prefix}{n}", f"{kind.field_tag}{n}", what,
-                            f"{kind.label} of {beam}, keV/um", out.name, ds, let=kind)
+            bundle.add(kind.field_folder, kind.field_tag, f"field {kind.label}",
+                       f"the {kind.label} of each field, keV/um", out.name, ds, what, let=kind)
 
     # The summed cube: what clinical staff actually review, rather than field-by-field.
     assert total is not None and cube is not None
@@ -946,8 +1050,8 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
     plan_out = run_dir / PLAN_DOSE_NAME
     ds.save_as(plan_out, enforce_file_format=True)
     written.append(plan_out)
-    bundle.add_plan(PLAN_DOSE_FOLDER, PLAN_DOSE_TAG, "plan", "plan dose, the sum of all fields",
-                    plan_out.name, ds)
+    bundle.add(PLAN_DOSE_FOLDER, PLAN_DOSE_TAG, "plan dose", "the plan dose, the sum of the fields",
+               plan_out.name, ds, "plan")
 
     for kind, weighted in let_sums.items():
         assert kind.plan_name and kind.plan_folder and kind.plan_tag
@@ -959,8 +1063,8 @@ def _write_doses(run_dir: Path, cubes: List[Tuple[int, Path]], templates: List[D
         out = run_dir / kind.plan_name
         ds.save_as(out, enforce_file_format=True)
         written.append(out)
-        bundle.add_plan(kind.plan_folder, kind.plan_tag, "plan", f"plan {kind.label}, the dose-weighted "
-                        f"mean of the fields', keV/um", out.name, ds, let=kind)
+        bundle.add(kind.plan_folder, kind.plan_tag, f"plan {kind.label}", f"the plan {kind.label}, keV/um",
+                   out.name, ds, "plan", let=kind)
     # The README lists the plan dose first, as the folders sort.
     bundle.rows.sort()
     return written
