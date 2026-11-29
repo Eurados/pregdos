@@ -41,7 +41,7 @@ grid and a TOPAS mask pre-pass. The details live in
 ## Running the webserver locally (development)
 
 Requires Python 3.11 or newer on Linux/macOS (Windows: WSL2 or Docker).
-To run simulations, also install OpenTOPAS 4.2.3 or newer;
+To run simulations, also install OpenTOPAS 4.2.3 or newer (4.3.0 recommended);
 see the [installation guide](docs/installation.md#local-workstation-install).
 
 ```bash
@@ -84,22 +84,23 @@ Pre-built images are published to the GitHub Container Registry and work on
 Linux, macOS, and Windows 10/11 (via Docker Desktop + WSL2) — no compilation needed.
 
 ```bash
-docker pull ghcr.io/eurados/pregdos:latest-topas4.2.3
-docker run --rm -it --hostname localhost -p 5000:5000 ghcr.io/eurados/pregdos:latest-topas4.2.3
+docker pull ghcr.io/eurados/pregdos:latest-topas4.3.0
+docker run --rm -it --hostname localhost -p 5000:5000 ghcr.io/eurados/pregdos:latest-topas4.3.0
 ```
 
 Then open http://localhost:5000 in a browser.
 
-PregDos requires OpenTOPAS 4.2.3 or newer. Older TOPAS/OpenTOPAS builds are not supported
+PregDos requires OpenTOPAS 4.2.3 or newer; 4.3.0 is recommended. Older TOPAS/OpenTOPAS builds are not supported
 because older multithreaded scorer statistics can be corrupted (issue #49).
 
 | Tag | OpenTOPAS | Geant4 |
 |-----|-----------|--------|
+| `latest-topas4.3.0` | v4.3.0 | 11.4.2 |
 | `latest-topas4.2.3` | v4.2.3 | 11.3.2 |
 
-For release-pinned tags (e.g. `v0.7.0-topas4.2.3`) see the
+For release-pinned tags (e.g. `v0.8.0-topas4.3.0`) see the
 [Packages](https://github.com/Eurados/pregdos/pkgs/container/pregdos) page. Pin one for
-anything you need to reproduce later; `latest-topas4.2.3` moves.
+anything you need to reproduce later; `latest-topas4.3.0` moves.
 
 ### Building from source
 
@@ -116,7 +117,7 @@ are documented in [docker/opentopas/README.md](docker/opentopas/README.md).
 pregdos/          Python package (Flask webserver, DICOM conversion)
 tests/            pytest test suite
 docker/
-    opentopas/    Standalone supported OpenTOPAS image (v4.2.3)
+    opentopas/    Standalone supported OpenTOPAS images (v4.3.0, v4.2.3)
     slurm/        Standalone SLURM image (for testing)
     pregdos/      Combined production image
 ```

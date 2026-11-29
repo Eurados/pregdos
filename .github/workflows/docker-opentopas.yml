@@ -15,8 +15,9 @@ on:
         description: 'OpenTOPAS version to build'
         type: choice
         required: true
-        default: '4.2.3'
+        default: '4.3.0'
         options:
+          - '4.3.0'
           - '4.2.3'
 
 jobs:
