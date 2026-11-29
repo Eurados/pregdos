@@ -74,7 +74,7 @@ BUNDLE_SUFFIX = "_rtdose"
 #: PregDos -- one plan per field before #163 -- and is built again on the next download
 #: (:func:`ensure_dose_export`), rather than handed out in the old layout.  Change it with the
 #: layout or the README.
-BUNDLE_LAYOUT = b"PregDos RTDOSE bundle, layout 2 (#163)"
+BUNDLE_LAYOUT = b"PregDos RTDOSE bundle, layout 3 (#163)"
 #: Bundle names of earlier PregDos versions: the flat bundle of #125, and before it the one
 #: holding the original RTPLAN and the plan dose only.  Deleted when the export is rebuilt.
 _FORMER_BUNDLE_NAMES = ("rtdose_eclipse_import.zip", "rtdose_plan_eclipse_import.zip")
@@ -681,15 +681,16 @@ def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
     else:
         mask = "LET is not masked, so expect such values wherever there is little dose."
     # Most severe first, as estimated: the stopping protons and the voxel-size bias are
-    # systematic and largest where the LET is high, the medium matters in bone and lung, the
-    # noise is masked in part.  Geant4's option 4 EM physics (TOPAS's default) steps protons
-    # with a final range of 50 um (G4EmStandardPhysics_option4), and the step that reaches the
-    # residual range deposits all of the energy left (G4VEnergyLossProcess::AlongStepDoIt).
+    # systematic and largest where the LET is high; the noise is masked in part; the mass LET
+    # is close to water's except in bone.  Geant4's option 4 EM physics (TOPAS's default)
+    # limits a proton's step to 0.1 R + 45 um (2 - 50 um / R) at residual range R, and to R
+    # below 50 um (G4EmStandardPhysics_option4), so the last ~100 um take one or two steps; the
+    # step that reaches R deposits all of the energy left (G4VEnergyLossProcess::AlongStepDoIt).
     topas = [
-        "Stopping protons: a proton's last step, from a residual range of about 50-100 um "
-        "(roughly 2 MeV in water) to rest, deposits all of its remaining energy, and TOPAS "
-        "scores it at the LET of its start energy, about 15-20 keV/um, though the LET rises "
-        "to about 80 keV/um as the proton stops. Where many protons stop, these steps carry "
+        "Stopping protons: TOPAS covers a proton's last ~100 um (about 2 MeV in water) in "
+        "one or two long steps, the last of which takes it to rest. Each is scored at the "
+        "LET of its start energy, 15-30 keV/um, though the LET rises to about 80 keV/um as "
+        "the proton stops. Where many protons stop, these steps carry "
         "most of the weight, so the dLET is too low there: at the distal edge and just "
         "behind the Bragg peak, where it matters most.",
         "Voxel size: TOPAS looks up the stopping power at the proton's energy at the start "
@@ -698,15 +699,16 @@ def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
         "all near the end of range, where the stopping power rises steeply. The mean step "
         "energy would be robust across voxel sizes (Cortes-Giraldo and Carabe, Phys. Med. "
         "Biol. 60 (2015) 2645).",
-        "Not LET in water: the value is the stopping power divided by the density of the "
-        "voxel's own material. In water this is the LET in keV/um. In other tissues it is "
-        "neither the LET in that tissue nor the LET in water.",
         "Noise: where few protons arrive, out of field and beyond the end of range, a "
         "voxel's LET rests on a few steps. A step that starts at a low energy, such as the "
         "short remainder after a proton's last long step, or a slow proton set free by a "
         "nuclear interaction, is scored near the Bragg peak's maximum LET, so single voxels "
-        f"reach about 90-100 keV/um. This is the opposite of the bias above, and only where "
+        f"reach about 90-100 keV/um. This is the opposite of the biases above, and only where "
         f"the dose is low. {mask} No statistical uncertainty is given for LET.",
+        "Mass LET: the value is the stopping power divided by the density of the voxel's "
+        "own material. In soft tissue and lung it is close to the LET in water; in bone it "
+        "is about 10% lower. It is not the LET in the tissue itself, which is this value "
+        "times the density (about 4 times lower in lung).",
         "Protons only: TOPAS scores the steps of primary and secondary protons. Heavier "
         "fragments (deuterons, alphas, ...) are left out.",
     ]
@@ -717,8 +719,8 @@ def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
                      "clean: it mixes dose to water with dose to medium. Treat it as an "
                      "approximation.")
     topas.append("dLET and tLET: dLET weights each proton step's LET by its energy loss (its "
-                 "deposit and its electrons'), tLET by its length. dLET is the higher of the "
-                 "two, and reacts more to the slow protons at the distal edge.")
+                 "deposit and its electrons'), tLET by its length. dLET is normally the higher "
+                 "of the two, and reacts more to the slow protons at the distal edge.")
     if any(not kind.plan_name for kind in lets):
         topas.append("There is no plan tLET: combining the fields' tLET needs the proton "
                      "fluence, which is not scored.")
@@ -730,7 +732,7 @@ def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
     ]
     title = "LET: READ THIS BEFORE USING THE " + " OR ".join(kind.label for kind in lets) + " PLANS"
     intro = ("The LET plans come from TOPAS's built-in ProtonLET scorer, which has known "
-             "limitations. They can only be regarded as estimates, and should not be used for "
+             "limitations. They can only be regarded as estimates, and should NOT be used for "
              "modelling, RBE or otherwise. Expect them to differ from the LET of other Monte "
              "Carlo codes and planning systems, for the reasons below.")
 
@@ -743,7 +745,7 @@ def _readme_let(lets: Sequence[LetKind], threshold: float) -> str:
             for b in bullets)
 
     return (f"\n{title}\n{'-' * len(title)}\n{textwrap.fill(intro, _README_WIDTH)}\n\n"
-            f"The TOPAS scorer, most severe first:\n{listed(topas)}\n\n"
+            f"Known TOPAS LET scoring issues:\n{listed(topas)}\n\n"
             f"Eclipse:\n{listed(eclipse)}\n")
 
 

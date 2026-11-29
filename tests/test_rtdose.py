@@ -878,18 +878,18 @@ def test_the_readme_carries_the_let_disclaimer(tmp_path, monkeypatch):
 
     assert "LET: READ THIS BEFORE USING THE dLET OR tLET PLANS\r\n" in readme
     # The scorer's limitations first, most severe first; then what Eclipse makes of the plans.
-    topas, eclipse = readme.split("The TOPAS scorer, most severe first:\r\n")[1].split("\r\nEclipse:\r\n")
+    topas, eclipse = readme.split("Known TOPAS LET scoring issues:\r\n")[1].split("\r\nEclipse:\r\n")
     assert [line.split(":")[0] for line in topas.split("\r\n") if line.startswith("- ")] == [
-        "- Stopping protons", "- Voxel size", "- Not LET in water", "- Noise", "- Protons only", "- Plan dLET",
+        "- Stopping protons", "- Voxel size", "- Noise", "- Mass LET", "- Protons only", "- Plan dLET",
         "- dLET and tLET", "- There is no plan tLET"]
     assert [line.split(":")[0] for line in eclipse.split("\r\n") if line.startswith("- ")] == ["- Units", "- Sums"]
     flat = " ".join(readme.split())
-    for caveat in ("They can only be regarded as estimates, and should not be used for modelling",
+    for caveat in ("They can only be regarded as estimates, and should NOT be used for modelling",
                    "LET in keV/um, although Eclipse labels them Gy",
                    "Eclipse may add up the fields in 4_dLET_fields and 5_tLET_fields",
                    "A sum of LETs is not a LET. For the whole plan, use 3_dLET_plan.",
                    "Heavier fragments (deuterons, alphas, ...) are left out",
-                   "neither the LET in that tissue nor the LET in water",
+                   "It is not the LET in the tissue itself",
                    "not at its mean energy over the step",
                    "below 2% of its maximum",
                    "No statistical uncertainty is given for LET",

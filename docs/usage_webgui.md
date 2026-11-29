@@ -273,12 +273,12 @@ whoever imports them. Read them with care:
   named `PregDos TOPAS LET in keV/um - not dose`, and each object's DoseComment says the same.
 - **Protons only, mass LET in the voxel's own material.** TOPAS scores the LET of protons,
   primary and secondary, as the stopping power divided by the density of the voxel's material:
-  keV/µm at 1 g/cm³, not LET in water. TOPAS looks up the stopping power at each step's starting
+  close to the LET in water in soft tissue and lung, about 10 % lower in bone, and not the LET
+  in the tissue itself (that is the value times the density). TOPAS looks up the stopping power at each step's starting
   energy, not its mean energy (Cortés-Giraldo and Carabe 2015), and steps end at voxel
   boundaries, so the LET depends on the dose grid's voxel size. It is worst for stopping
-  protons: the last step, from a residual range of about 50–100 µm to rest, deposits all the
-  energy left and is scored at the LET of its start (about 15–20 keV/µm), so dLET is too low at
-  the distal edge. dicomexport's README has the details.
+  protons: TOPAS covers a proton's last ~100 µm in one or two long steps, each scored at the LET
+  of its start energy (15–30 keV/µm), so dLET is too low at the distal edge. dicomexport's README has the details.
 - **Masked where the dose is low.** Where few protons reach a voxel, the LET is noise, with
   single steps up to ~100 keV/µm. The export sets LET to 0 where the dose is below 2 % of its
   maximum: each field's LET by that field's dose, the plan dLET by the plan dose. The fraction is
