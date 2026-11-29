@@ -17,8 +17,14 @@
     </p>
   {% endif %}
 
-  {% if can_cancel or can_rerun or can_move_up %}
+  {% if can_submit or can_cancel or can_rerun or can_move_up %}
     <div class="actions">
+      {% if can_submit %}
+        <form method="POST" action="{{ url_for('submit_converted_run', study=study, run_id=run_id) }}">
+          {{ csrf_field() }}
+          <button type="submit" class="btn primary">Submit run</button>
+        </form>
+      {% endif %}
       {% if can_cancel %}
         <form method="POST" action="{{ url_for('cancel_run', study=study, run_id=run_id) }}">
           {{ csrf_field() }}

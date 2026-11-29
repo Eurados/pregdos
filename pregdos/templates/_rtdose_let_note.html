@@ -1,0 +1,14 @@
+{# The LET plans in the RTDOSE export (#155), after the dose's note.  `dose_lets` is the LET the
+   run scored: ["dLET"], ["tLET"], ["dLET", "tLET"], or empty.  There is no plan tLET. #}
+{%- if dose_lets %}
+  It also holds {{ dose_lets | join(" and ") }} as plans of their own:
+  {%- if dose_lets == ["dLET"] %} the fields' dLET as one plan, and the plan dLET.
+  {%- elif "dLET" in dose_lets %} the fields' dLET and tLET as one plan each, and the plan dLET.
+  {%- else %} the fields' tLET as one plan.
+  {%- endif %}
+  <strong>LET plans hold keV/µm, although Eclipse shows them as Gy</strong>, and are estimates
+  only: the <code>README.txt</code> lists their limitations.
+  <strong>Eclipse may add up the fields' LET and show the sum as the plan's total: a sum of LETs
+  is not a LET.</strong>
+  {%- if "dLET" in dose_lets %} For the whole plan, use the plan dLET.{% endif %}
+{%- endif %}

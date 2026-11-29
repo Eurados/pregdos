@@ -63,7 +63,65 @@ def test_field_command_quotes_hostile_names(monkeypatch):
 # --- local backend ---
 
 @pytest.mark.parametrize("backend", [executor.SLURM, executor.LOCAL])
+def test_material_identity_comes_from_the_pasted_table(run_dir, monkeypatch, mocker, backend):
+    """dicomexport >= 2.0 pastes the table (-S) and records its SHA-256.  That is what TOPAS
+    reads, so it is the identity -- not whatever file sits at that path now."""
+    sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"     # sha256("abc")
+    (run_dir.parent / "HUtoMaterial Site.txt").write_bytes(b"changed since conversion")
+    (run_dir / "topas_field01.txt").write_text(
+        f"# INCLUDE_INLINE: ../HUtoMaterial Site.txt sha256={sha}\n"
+        f"# BEGIN INCLUDE_INLINE: ../HUtoMaterial Site.txt sha256={sha}\n"
+        "abc\n"
+        "# END INCLUDE_INLINE: ../HUtoMaterial Site.txt\n"
+    )
+    monkeypatch.setenv("PREGDOS_EXECUTOR", backend)
+    mocker.patch.object(executor.subprocess, "run", return_value=mocker.Mock(
+        returncode=0, stdout="Submitted batch job 123\n"))
+    mocker.patch.object(executor, "start_next_local_run")
+
+    executor.submit_run(run_dir, ["topas_field01.txt"])
+
+    saved = executor.read_run_metadata(run_dir)
+    assert saved.material_table == "HUtoMaterial Site.txt"
+    assert saved.material_table_sha256 == sha
+
+
+def test_submission_records_what_the_run_was_converted_with(run_dir, monkeypatch, mocker):
+    """From the first field's header, into run.json -- so a report can say it after the site's
+    directory or dicomexport itself has changed (#132)."""
+    from tests.test_provenance import FIELD
+
+    (run_dir / "topas_field01.txt").write_text(FIELD)
+    monkeypatch.setenv("PREGDOS_EXECUTOR", executor.LOCAL)
+    mocker.patch.object(executor, "start_next_local_run")
+
+    executor.submit_run(run_dir, ["topas_field01.txt"])
+
+    record = executor.read_run_metadata(run_dir).conversion
+    assert record.material_overrides == ["Hip implant=ImplantSteel", "BODY=G4_WATER"]
+    assert record.config_dir == "/etc/dicomexport (--config-dir)"
+
+
+def test_the_record_comes_from_a_field_even_when_the_mask_prepass_is_submitted_first(run_dir, monkeypatch, mocker):
+    """The pre-pass has the pasted table but no dicomexport header: reading the record from it
+    left every run that scores a structure without one (#161)."""
+    from tests.test_provenance import FIELD
+
+    (run_dir / "structure_mask_prepass.txt").write_text("# PregDos RTSTRUCT mask pre-pass\n")
+    (run_dir / "topas_field01.txt").write_text(FIELD)
+    monkeypatch.setenv("PREGDOS_EXECUTOR", executor.LOCAL)
+    mocker.patch.object(executor, "start_next_local_run")
+
+    executor.submit_run(run_dir, ["structure_mask_prepass.txt", "topas_field01.txt"])
+
+    record = executor.read_run_metadata(run_dir).conversion
+    assert record is not None
+    assert record.config_dir == "/etc/dicomexport (--config-dir)"
+
+
+@pytest.mark.parametrize("backend", [executor.SLURM, executor.LOCAL])
 def test_submission_preserves_material_identity_after_file_changes(run_dir, monkeypatch, mocker, backend):
+    """A field converted by dicomexport 1.x names the table with includeFile."""
     table = run_dir.parent / "HUtoMaterial Site.txt"
     table.write_bytes(b"abc")
     (run_dir / "topas_field01.txt").write_text(
@@ -878,3 +936,42 @@ def test_run_metadata_is_never_readable_half_written(tmp_path):
 
     assert torn == 0, f"{torn} of {reads} reads saw a half-written run.json"
     assert not list(run_dir.glob("*.tmp")), "a temp file was left behind"
+
+
+# --- Embedded files keep their bytes (#166) ---
+
+_CRLF_TABLE = "# a table saved on Windows\r\ns:Ge/Patient/ImagingToMaterialConverter = \"Schneider\"\r\n\xe6\r\n"
+
+
+def _with_crlf_table(path):
+    """A field input with a pasted CRLF table, as dicomexport writes it: LF lines of its own,
+    the table's bytes as they are, and the SHA-256 of those bytes."""
+    import hashlib
+    raw = _CRLF_TABLE.encode("latin-1")         # one byte that is not UTF-8, too
+    sha = hashlib.sha256(raw).hexdigest()
+    path.write_bytes(
+        b"# BEGIN INCLUDE_INLINE: ../table.txt sha256=" + sha.encode() + b"\n" + raw
+        + b"\n# END INCLUDE_INLINE: ../table.txt\n" + DICOMEXPORT_SETUP.encode())
+    return raw
+
+
+def _pasted_table_bytes(path):
+    from pregdos import topas_include
+    from pregdos.textio import read_text_exact
+    table = topas_include.material_table(read_text_exact(path))
+    assert table is not None
+    return table.content.encode("utf-8", "surrogateescape"), table.sha256
+
+
+def test_thread_count_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
+    import hashlib
+    path = tmp_path / "topas_field01.txt"
+    raw = _with_crlf_table(path)
+
+    executor.set_thread_count(path, 8)
+    executor.set_history_interval(path, 8)
+
+    content, sha = _pasted_table_bytes(path)
+    assert content == raw
+    assert hashlib.sha256(content).hexdigest() == sha
+    assert b"i:Ts/NumberOfThreads                     = 8" in path.read_bytes()

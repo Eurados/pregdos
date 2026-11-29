@@ -1,3 +1,4 @@
+import pytest
 import textwrap
 
 from pregdos.topas_scorer import (
@@ -167,6 +168,57 @@ def test_append_scorers_removes_infield_when_requested(tmp_path):
     assert _TIME_BODY in result
 
 
+# dicomexport >= 2.0 in sources mode: the per-spot sources follow the scorer block under a
+# two-line banner, and there is no TIME FEATURES banner at all.
+_SOURCES_HEADER = (
+    "##############################################\n"
+    "###   B E A M :   O N E   S O U R C E      ###\n"
+    "###          P E R   S P O T               ###\n"
+    "##############################################\n"
+)
+
+_SOURCES_BODY = textwrap.dedent("""\
+    i:Tf/NumberOfSequentialTimes                 = 10
+    s:So/Spot0001/Type                           = "Emittance"
+    i:So/Spot0001/NumberOfHistoriesInRun         = 3
+""")
+
+
+@pytest.mark.parametrize("keep_infield", [True, False])
+def test_append_scorers_keeps_the_sources_mode_beam(tmp_path, keep_infield):
+    """The bug this guards: the scorer block was taken to run to TIME FEATURES, or to the end
+    of the file without one, so in sources mode the whole beam was dropped with the in-field
+    scorer.  TOPAS then ran its demo source with 0 histories and reported 0 dose, cleanly."""
+    p = tmp_path / "topas_field01.txt"
+    p.write_text("# header\n\n" + _SCORER_HEADER + _INFIELD_BLOCK + _SOURCES_HEADER + _SOURCES_BODY)
+
+    append_scorers(str(p), ScorerConfig(scorers=[_make_entry(ScorerType.GAMMA_DOSE)],
+                                        keep_infield=keep_infield))
+
+    result = p.read_text()
+    assert result.endswith(_SOURCES_HEADER + _SOURCES_BODY)
+    assert "DoseGamma_fetus" in result
+    assert ("DoseToWater" in result) == keep_infield
+
+
+@pytest.mark.parametrize("layout, after_run", [
+    ("# SPOT_MODE: sources\n# RUNS: 10\n", True),       # batches: one result per batch
+    ("# SPOT_MODE: sources\n# RUNS: 1\n", False),       # a single batch: one result
+    ("# SPOT_MODE: timefeature\n# RUNS: 659\n", False), # runs are spots, not batches
+    ("", False),                                          # dicomexport < 2.0
+])
+def test_added_scorers_report_per_batch_only_in_a_batched_field(tmp_path, layout, after_run):
+    p = tmp_path / "topas_field01.txt"
+    p.write_text("# REQUESTED_HISTORIES: 1000\n# PARTICLE_SCALING: 1.0\n" + layout
+                 + _SCORER_HEADER + _INFIELD_BLOCK + _SOURCES_HEADER + _SOURCES_BODY)
+
+    append_scorers(str(p), ScorerConfig(scorers=[_make_entry(ScorerType.GAMMA_DOSE)], keep_infield=True))
+
+    result = p.read_text()
+    assert ('b:Sc/DoseGamma_fetus/OutputAfterRun' in result) == after_run
+    assert "Sc/Dose/OutputAfterRun" not in result         # the DICOM cube adds up by itself
+
+
 def test_append_scorers_multiple_scorers(tmp_path):
     p = _make_topas_file(tmp_path)
     config = ScorerConfig(
@@ -273,3 +325,82 @@ def test_scorer_config_from_form_no_grid():
     })
     config = scorer_config_from_form(form)
     assert config.grid is None
+
+
+#: The in-field scorer block dicomexport 2.1.0 writes with --dlet --tlet, verbatim (#155).
+_INFIELD_BLOCK_LET = """\
+s:Sc/Dose/Quantity                   = "DoseToWater"
+b:Sc/Dose/PreCalculateStoppingPowerRatios = "True"
+s:Sc/Dose/Component                  = "Patient/RTDoseGrid"
+s:Sc/Dose/ReferencedDicomPatient     = "Patient"
+s:Sc/Dose/IfOutputFileAlreadyExists  = "Overwrite"
+s:Sc/Dose/OutputType                 = "DICOM"
+s:Sc/Dose/OutputFile                 = "topas_field01"
+b:Sc/Dose/DICOMOutput32BitsPerPixel  = "T"
+
+# LETd: TOPAS ProtonLET, protons only, mass LET in the voxel's own material,
+# in MeV/mm/(g/cm3), i.e. keV/um at density 1. Not converted to water. See README.
+# TOPAS writes no DoseUnits for a non-dose quantity; the description says what it is.
+s:Sc/LETd/SeriesDescription          = "LETd [keV/um] - not dose"
+s:Sc/LETd/Quantity                   = "ProtonLET"
+s:Sc/LETd/WeightBy                   = "Dose"
+b:Sc/LETd/UsePreStepLookup           = "True"
+s:Sc/LETd/Component                  = "Patient/RTDoseGrid"
+s:Sc/LETd/ReferencedDicomPatient     = "Patient"
+s:Sc/LETd/IfOutputFileAlreadyExists  = "Overwrite"
+s:Sc/LETd/OutputType                 = "DICOM"
+s:Sc/LETd/OutputFile                 = "topas_field01_LETd"
+b:Sc/LETd/DICOMOutput32BitsPerPixel  = "T"
+
+# LETt: TOPAS ProtonLET, protons only, mass LET in the voxel's own material,
+# in MeV/mm/(g/cm3), i.e. keV/um at density 1. Not converted to water. See README.
+# TOPAS writes no DoseUnits for a non-dose quantity; the description says what it is.
+s:Sc/LETt/SeriesDescription          = "LETt [keV/um] - not dose"
+s:Sc/LETt/Quantity                   = "ProtonLET"
+s:Sc/LETt/WeightBy                   = "Track"
+b:Sc/LETt/UsePreStepLookup           = "True"
+s:Sc/LETt/Component                  = "Patient/RTDoseGrid"
+s:Sc/LETt/ReferencedDicomPatient     = "Patient"
+s:Sc/LETt/IfOutputFileAlreadyExists  = "Overwrite"
+s:Sc/LETt/OutputType                 = "DICOM"
+s:Sc/LETt/OutputFile                 = "topas_field01_LETt"
+b:Sc/LETt/DICOMOutput32BitsPerPixel  = "T"
+
+"""
+
+
+@pytest.mark.parametrize("scorers", [[], [_make_entry(ScorerType.GAMMA_DOSE)]])
+def test_dicomexports_let_scorers_are_kept_as_written_in_a_batched_field(tmp_path, scorers):
+    """LET adds up over the batches by itself, as the dose cube does: an OutputAfterRun would
+    leave one cube per batch and none for the field, and batch LETs cannot be combined."""
+    p = tmp_path / "topas_field01.txt"
+    p.write_text("# REQUESTED_HISTORIES: 1000\n# PARTICLE_SCALING: 1.0\n# SPOT_MODE: sources\n# RUNS: 10\n"
+                 + _SCORER_HEADER + _INFIELD_BLOCK_LET + _SOURCES_HEADER + _SOURCES_BODY)
+
+    append_scorers(str(p), ScorerConfig(scorers=scorers, keep_infield=True))
+
+    result = p.read_text()
+    assert _INFIELD_BLOCK_LET in result
+    assert "Sc/LETd/OutputAfterRun" not in result and "Sc/LETt/OutputAfterRun" not in result
+    assert result.endswith(_SOURCES_HEADER + _SOURCES_BODY)
+
+
+def test_append_scorers_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
+    """Read with universal newlines, the rewrite turned the table's CRLF into LF, and its bytes
+    no longer matched the SHA-256 dicomexport recorded (#166)."""
+    import hashlib
+
+    from pregdos import topas_include
+    from pregdos.textio import read_text_exact
+    raw = b"# saved on Windows\r\ns:Ge/Patient/ImagingToMaterialConverter = \"Schneider\"\r\n"
+    sha = hashlib.sha256(raw).hexdigest()
+    p = _make_topas_file(tmp_path)
+    p.write_bytes(b"# BEGIN INCLUDE_INLINE: ../table.txt sha256=" + sha.encode() + b"\n" + raw
+                  + b"\n# END INCLUDE_INLINE: ../table.txt\n" + p.read_bytes())
+
+    append_scorers(str(p), ScorerConfig(scorers=[_make_entry(ScorerType.NEUTRON_DOSE_EQUIV)],
+                                        keep_infield=True))
+
+    table = topas_include.material_table(read_text_exact(p))
+    assert table is not None and table.content.encode() == raw
+    assert "DoseEquivNeutron_fetus" in p.read_text()

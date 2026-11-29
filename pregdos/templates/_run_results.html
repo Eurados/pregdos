@@ -59,6 +59,13 @@
                 </td>
                 <td>{{ dt.unit }}</td>
               </tr>
+            {% elif g.missing_fields %}
+              {# A total over the fields that happen to have results would look complete. #}
+              <tr class="scorer-total">
+                <td colspan="3"></td>
+                <td><strong>All fields</strong></td>
+                <td colspan="3" class="hint">No total: no result for field {{ g.missing_fields | join(", ") }}</td>
+              </tr>
             {% endif %}
           </tbody>
         {% endfor %}
@@ -92,7 +99,7 @@
       <div class="download-actions">
         <a class="btn primary" href="{{ url_for('download_report', study=study, run_id=run_id) }}">CSV</a>
         <a class="btn" href="{{ url_for('download_pdf_report', study=study, run_id=run_id) }}">PDF</a>
-        {% if can_export_dose %}
+        {% if can_export_dose and not let_problem %}
           <a class="btn"
              href="{{ url_for('download_rtdose_bundle', study=study, run_id=run_id) }}"
              title="DICOM dose export for TPS import">RTDOSE</a>
@@ -102,10 +109,15 @@
     <ul class="download-notes">
       <li><strong>CSV</strong>: raw numeric results, provenance, histories, and normalization audit fields.</li>
       <li><strong>PDF</strong>: formatted dose report for review and archiving.</li>
-      {% if can_export_dose %}
-        <li><strong>RTDOSE</strong>: DICOM dose export for TPS import, in Gy(RBE) for the whole course.</li>
+      {% if can_export_dose and not let_problem %}
+        <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — one
+          folder per plan to import: the plan dose, and the fields' doses together as a second plan, in
+          Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.{% include "_rtdose_let_note.html" %}</li>
       {% endif %}
     </ul>
+    {% if can_export_dose and let_problem %}
+      {% include "_rtdose_let_problem.html" %}
+    {% endif %}
   {% elif status in ('running', 'queued') %}
     <p>No results yet — the run is still going.</p>
   {% elif can_export_dose %}
@@ -129,11 +141,13 @@
          set outright, so say why here rather than offering a button that cannot work. #}
       <div class="hint-box">
         ⚠ <strong>The dose export is unavailable for this run.</strong>
-        Field{{ 's' if missing_cubes|length > 1 }} {{ missing_cubes|join(', ') }} produced no dose
-        cube. A plan dose built from the remaining fields would not be the whole course, though
+        Field{{ 's' if missing_cubes|length > 1 }} {{ missing_cubes|join(', ') }} of this run
+        {{ 'have' if missing_cubes|length > 1 else 'has' }} no dose cube, or no TOPAS input. A plan dose built from the remaining fields would not be the whole course, though
         the exported object would still describe itself as one, so PregDos refuses to build it.
         Rerun the missing field{{ 's' if missing_cubes|length > 1 }}, then export.
       </div>
+    {% elif let_problem %}
+      {% include "_rtdose_let_problem.html" %}
     {% else %}
     <p class="hint retention-notice">
       ⚠ PregDos is under active development and validation is ongoing; results should be
@@ -152,22 +166,28 @@
       </div>
     </div>
     <ul class="download-notes">
-      <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> — the summed plan dose
-        <code>rtdose_plan.dcm</code> plus the RTPLAN needed to connect it on import, in Gy(RBE)
-        for the whole course.</li>
+      <li><strong>RTDOSE</strong>: <code>{{ dose_bundle_name }}</code> for Eclipse's DICOM Import — one
+        folder per plan to import: the plan dose, and the fields' doses together as a second plan, in
+        Gy(RBE) for the whole course. Its <code>README.txt</code> says how to import it.{% include "_rtdose_let_note.html" %}</li>
       {% if dose_only %}
         <li>No CSV or PDF report: both summarise structure scorers, and this run has none.</li>
       {% endif %}
     </ul>
     {% if dose_identity %}
       <div class="hint-box">
-        The exported dose object is identified by
-        SeriesInstanceUID <code>{{ dose_identity.series_uid }}</code> and
-        SOPInstanceUID <code>{{ dose_identity.sop_uid }}</code>.
+        The import creates these plans, each unapproved:
+        <ul>
+          {% for p in dose_identity %}
+            <li><code>{{ p.plan_label }}</code> from <code>{{ p.folder }}/</code>
+              (SOPInstanceUID <code>{{ p.plan_uid }}</code>)</li>
+          {% endfor %}
+        </ul>
+        The separate <code>rtdose_*.dcm</code> files in the file list reference the clinical
+        plan, for Import Dosegrid.
       </div>
     {% else %}
-      <p class="hint">The cube is built the first time it is downloaded; its
-        SeriesInstanceUID and SOPInstanceUID are shown here once it exists.</p>
+      <p class="hint">The export is built the first time it is downloaded; the plan and UIDs
+        it creates on import are shown here once it exists.</p>
     {% endif %}
     {% endif %}
   {% else %}
