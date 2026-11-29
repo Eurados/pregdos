@@ -195,8 +195,16 @@ When you submit the run, PregDos selects an executor:
   available.
 - `local` when `PREGDOS_EXECUTOR=local`, or when `auto` does not find SLURM.
 
+On SLURM, a **Partition** dropdown sits next to the submit button. It lists the partitions
+`sinfo` shows, each with its CPUs and memory per node and its time limit. Partitions that are
+down are greyed out. **SLURM default** sends the run to SLURM's own default partition, which the
+option names. The site's `[scheduler] partition` is preselected when set, and
+`[scheduler] partitions` can narrow the list. If `sinfo` cannot be read, the page says where
+the run goes instead. On the local backend there is no dropdown.
+
 The run detail page shows the status and progress for each field. Local runs are processed by
-a FIFO scheduler. SLURM runs record the submitted job IDs.
+a FIFO scheduler. SLURM runs record the submitted job IDs and the partition, which the CSV and
+PDF reports show under **Executed on**.
 
 Every field writes:
 
@@ -302,6 +310,8 @@ metadata files from the run directory.
 
 Use **Rerun** to submit the same generated TOPAS field files again. PregDos clears stale run
 outputs before resubmitting so a previous result cannot be mistaken for a new result.
+On SLURM, Rerun offers the partition dropdown too, preselected with the partition the run last
+went to. To move a run to another partition, cancel it, choose another and rerun.
 
 Use **New simulation** to upload another study or create another conversion of the same study.
 Each conversion gets a new `run_<timestamp>` directory.

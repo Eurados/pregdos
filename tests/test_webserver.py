@@ -485,6 +485,8 @@ def test_submit_runs_structure_mask_prepass_before_fields(client, tmp_path, mock
     (run_dir / "structure_mask_prepass.txt").write_text("# mask prepass")
     (run_dir / "topas_field01.txt").write_text("# topas input")
 
+    # The partition list is not what this test is about (#146); sinfo would be the first call.
+    mocker.patch("pregdos.webserver.partitions.list_partitions", return_value=None)
     mock_run = mocker.patch("pregdos.executor.subprocess.run", return_value=FakeSbatchResult())
     mocker.patch("pregdos.executor.os.geteuid", return_value=1000)
     response = client.post(
@@ -1460,7 +1462,7 @@ def test_submitting_a_converted_run_submits_its_fields(client, tmp_path, mocker,
     resp = client.post(f"/studies/alpha/{run_id}/submit")
 
     assert resp.status_code == 302
-    submit.assert_called_once_with(run_dir, ["topas_field01.txt", "topas_field02.txt"])
+    submit.assert_called_once_with(run_dir, ["topas_field01.txt", "topas_field02.txt"], None)
 
 
 def test_submit_route_refuses_a_run_that_was_submitted_already(client, tmp_path, mocker):
@@ -1533,7 +1535,7 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     resp = client.post(f"/studies/alpha/{run_id}/rerun", follow_redirects=True)
 
     assert resp.status_code == 200
-    submit.assert_called_once_with(run_dir, ["topas_field01.txt"])
+    submit.assert_called_once_with(run_dir, ["topas_field01.txt"], None)
     assert not (run_dir / "topas_field01.exit_code").exists()
     assert not (run_dir / "topas_field01_neutron_BrainStem.csv").exists()
     assert not (run_dir / "topas_field01.log").exists()
@@ -3458,3 +3460,156 @@ def test_a_failed_export_does_not_serve_the_bundle_already_there(client, tmp_pat
 
     assert resp.status_code == 302
     assert not bundle.exists()
+
+
+# --- The SLURM partition, chosen at submission (#146) ---
+
+_SINFO = "debug*|up|28|64000|1-00:00:00\nlong|up|64|512000|7-00:00:00\nbroken|down|8|16000|2:00:00\n"
+
+
+def _slurm(monkeypatch, mocker, sinfo=_SINFO):
+    """The SLURM backend, with `sinfo` listing ``sinfo`` (None: sinfo cannot be read)."""
+    from pregdos import partitions
+    monkeypatch.setenv("PREGDOS_EXECUTOR", "slurm")
+    mocker.patch("pregdos.webserver.partitions.list_partitions",
+                 return_value=None if sinfo is None else partitions.parse_sinfo(sinfo))
+    mocker.patch("pregdos.webserver.versions.submit_blocker", return_value=None)
+
+
+def _submitted(mocker, backend=executor.SLURM):
+    return mocker.patch("pregdos.webserver.executor.submit_run", return_value=executor.RunInfo(
+        backend=backend, submitted="now", fields=[executor.FieldJob("topas_field01.txt", "7")]))
+
+
+def test_the_local_backend_shows_no_partition(client, tmp_path):
+    run_id, _ = _converted_run(tmp_path)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "Submit run" in body
+    assert 'name="partition"' not in body and "Partition" not in body
+
+
+def test_slurm_offers_its_partitions_with_slurms_default_first(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker)
+    run_id, _ = _converted_run(tmp_path)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert '<option value="" selected>SLURM default (debug)</option>' in body
+    assert '<option value="long">long — 64 CPUs, 500 GB, max 7-00:00:00</option>' in body
+    assert '<option value="broken" disabled>broken — 8 CPUs, 16 GB, max 2:00:00, down</option>' in body
+
+
+def test_the_configured_partition_is_preselected(client, tmp_path, monkeypatch, mocker, write_config):
+    write_config('[scheduler]\npartition = "long"\n')
+    _slurm(monkeypatch, mocker)
+    run_id, _ = _converted_run(tmp_path)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert '<option value="long" selected>' in body
+
+
+def test_without_sinfo_the_page_says_where_the_run_goes(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker, sinfo=None)
+    run_id, _ = _converted_run(tmp_path)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert 'name="partition"' not in body
+    assert "Partition: SLURM default (the partition list could not be read)." in body
+
+
+def test_the_chosen_partition_is_submitted(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker)
+    run_id, run_dir = _converted_run(tmp_path)
+    submit = _submitted(mocker)
+
+    client.post(f"/studies/alpha/{run_id}/submit", data={"partition": "long"})
+
+    submit.assert_called_once_with(run_dir, ["topas_field01.txt", "topas_field02.txt"], "long")
+
+
+@pytest.mark.parametrize("partition, reason", [
+    ("research", "is not one this site offers"),
+    ("broken", "is down"),
+])
+def test_a_partition_that_cannot_be_used_is_refused(client, tmp_path, monkeypatch, mocker, partition, reason):
+    """The list is read again at submission: a form can be posted by hand."""
+    _slurm(monkeypatch, mocker)
+    run_id, _ = _converted_run(tmp_path)
+    submit = _submitted(mocker)
+
+    resp = client.post(f"/studies/alpha/{run_id}/submit", data={"partition": partition}, follow_redirects=True)
+
+    assert f"Cannot submit: partition &#39;{partition}&#39; {reason}" in resp.data.decode()
+    submit.assert_not_called()
+
+
+def test_rerun_preselects_the_partition_the_run_went_to(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker)
+    run_id, run_dir = _completed_run(tmp_path)
+    info = json.loads((run_dir / "run.json").read_text())
+    (run_dir / "run.json").write_text(json.dumps({**info, "backend": "slurm", "partition": "long"}))
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "Rerun" in body
+    assert '<option value="long" selected>' in body
+
+
+def test_rerun_can_go_to_another_partition(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker)
+    run_id, run_dir = _completed_run(tmp_path)
+    submit = _submitted(mocker)
+
+    client.post(f"/studies/alpha/{run_id}/rerun", data={"partition": ""})
+
+    submit.assert_called_once_with(run_dir, ["topas_field01.txt"], "")
+
+
+def test_a_refused_partition_leaves_the_results_of_a_rerun_alone(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker)
+    run_id, run_dir = _completed_run(tmp_path)
+    submit = _submitted(mocker)
+
+    resp = client.post(f"/studies/alpha/{run_id}/rerun", data={"partition": "broken"}, follow_redirects=True)
+
+    assert "Cannot rerun: partition &#39;broken&#39; is down" in resp.data.decode()
+    submit.assert_not_called()
+    assert (run_dir / "topas_field01.exit_code").exists()
+    assert (run_dir / _REAL_CSV.name).exists()
+
+
+def test_nothing_usable_on_offer_refuses_a_rerun_that_posts_no_partition(
+        client, tmp_path, monkeypatch, mocker, write_config):
+    """The allowlist names no partition sinfo lists: no dropdown, so no field is posted."""
+    write_config('[scheduler]\npartitions = ["clinical"]\n')
+    _slurm(monkeypatch, mocker, sinfo="research*|up|16|32000|infinite\n")
+    run_id, run_dir = _completed_run(tmp_path)
+    submit = _submitted(mocker)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+    resp = client.post(f"/studies/alpha/{run_id}/rerun", follow_redirects=True)
+
+    assert 'name="partition"' not in body and "could not be read" not in body
+    assert "No partition this site offers is available" in body
+    assert "Cannot rerun: SLURM&#39;s default partition is not one this site offers" in resp.data.decode()
+    submit.assert_not_called()
+    assert (run_dir / "topas_field01.exit_code").exists()
+
+
+def test_a_down_default_is_not_offered_and_a_rerun_to_it_is_refused(client, tmp_path, monkeypatch, mocker):
+    _slurm(monkeypatch, mocker, sinfo="clinical*|down|64|131072|7-00:00:00\nlong|up|64|512000|7-00:00:00\n")
+    run_id, run_dir = _completed_run(tmp_path)
+    submit = _submitted(mocker)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+    resp = client.post(f"/studies/alpha/{run_id}/rerun", data={"partition": ""}, follow_redirects=True)
+
+    assert "SLURM default" not in body
+    assert '<option value="long" selected>' in body
+    assert "Cannot rerun: SLURM&#39;s default partition &#39;clinical&#39; is down" in resp.data.decode()
+    submit.assert_not_called()
+    assert (run_dir / "topas_field01.exit_code").exists()

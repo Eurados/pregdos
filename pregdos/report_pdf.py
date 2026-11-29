@@ -362,6 +362,7 @@ def build_report_pdf(
         ("TOPAS", provenance.get("topas", "")),
         ("dicomexport", provenance.get("dicomexport", "")),
         ("Geant4", provenance.get("geant4", "")),
+        ("Executed on", provenance.get("execution", "unavailable")),
     ])
     # A last row of the same table, full width, and clipped in the middle if it comes to that:
     # the filename is user-chosen and can be arbitrarily long, and it is the hash on the end

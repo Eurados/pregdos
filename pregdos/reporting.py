@@ -435,6 +435,17 @@ def _conversion_fields(record: ConversionRecord | None) -> dict[str, str]:
     }
 
 
+def _execution_field(info: executor.RunInfo | None) -> str:
+    """Where the run's fields ran: ``local``, or SLURM and its partition (#146)."""
+    if info is None:
+        return "unavailable"
+    if info.backend != executor.SLURM:
+        return "local"
+    if info.partition is None:
+        return "SLURM"                  # submitted before the partition was recorded
+    return f"SLURM, partition {info.partition}" if info.partition else "SLURM, default partition"
+
+
 def report_provenance(run_dir: Path) -> dict[str, str]:
     repo_root = Path(__file__).resolve().parent.parent
     info = executor.read_run_metadata(run_dir)
@@ -447,6 +458,7 @@ def report_provenance(run_dir: Path) -> dict[str, str]:
         "topas": versions.topas_version(),
         "geant4": versions.geant4_version(),
         "material_table": _material_table_field(info),
+        "execution": _execution_field(info),
         **_conversion_fields(record),
     }
 
@@ -480,6 +492,7 @@ def build_report_csv(run_dir: Path, study: str, run_id: str, root: str | Path) -
     geant4 = provenance.get("geant4", "")
     writer.writerow(["# Geant4", f"v{geant4}" if geant4 else ""])
     writer.writerow(["# Material table", provenance.get("material_table", "")])
+    writer.writerow(["# Executed on", provenance.get("execution", "")])
     for key, label in CONVERSION_FIELDS:
         writer.writerow([f"# {label}", provenance.get(key, "")])
     for warning in warnings:

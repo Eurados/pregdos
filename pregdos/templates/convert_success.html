@@ -25,6 +25,7 @@
       <input type="hidden" name="out_files" value="{{ f }}">
     {% endfor %}
     <div class="actions">
+      {% include "_partition_select.html" %}
       <button type="submit" class="btn primary">Submit Jobs</button>
       <a class="btn btn-secondary" href="{{ url_for('upload_files') }}">Convert another study</a>
     </div>

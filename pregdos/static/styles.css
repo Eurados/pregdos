@@ -658,6 +658,21 @@ button:focus-visible,
   flex-wrap: wrap;
 }
 
+/* The SLURM partition beside the button that submits (#146).  The run page's forms hold a
+   button each, so a form holding the dropdown too lays the two out in a row. */
+.actions form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.partition-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .download-panel {
   display: flex;
   align-items: center;

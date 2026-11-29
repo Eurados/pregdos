@@ -22,6 +22,7 @@
       {% if can_submit %}
         <form method="POST" action="{{ url_for('submit_converted_run', study=study, run_id=run_id) }}">
           {{ csrf_field() }}
+          {% include "_partition_select.html" %}
           <button type="submit" class="btn primary">Submit run</button>
         </form>
       {% endif %}
@@ -40,6 +41,7 @@
       {% if can_rerun %}
         <form method="POST" action="{{ url_for('rerun_run', study=study, run_id=run_id) }}">
           {{ csrf_field() }}
+          {% include "_partition_select.html" %}
           <button type="submit" class="btn btn-secondary">Rerun</button>
         </form>
       {% endif %}

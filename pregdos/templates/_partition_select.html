@@ -1,0 +1,17 @@
+{# The SLURM partition of a submission (#146), inside the submitting form.  Nothing on the local
+   backend.  A note when `sinfo` cannot be read (no field is posted, so the run goes where it
+   did before) or when nothing on offer is usable. #}
+{%- if partition_form %}
+  {%- if partition_form.options %}
+    <label class="partition-select">Partition
+      <select name="partition" class="select-input">
+        {%- for o in partition_form.options %}
+        <option value="{{ o.value }}"{% if o.value == partition_form.selected %} selected{% endif %}{% if o.disabled %} disabled{% endif %}>{{ o.label }}</option>
+        {%- endfor %}
+      </select>
+    </label>
+  {%- endif %}
+  {%- if partition_form.note %}
+    <small class="hint">{{ partition_form.note }}</small>
+  {%- endif %}
+{%- endif %}

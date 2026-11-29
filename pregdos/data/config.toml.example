@@ -64,8 +64,13 @@
 ## omitted from the sbatch line entirely -- so SLURM applies its own site default.  Set one
 ## only when this site needs something other than that default.
 
-## sbatch --partition
+## sbatch --partition.  The user chooses the partition when submitting a run, from those
+## `sinfo` lists; this one is preselected.  Empty preselects SLURM's default partition.
 # partition = ""
+
+## The partitions offered when submitting, e.g. ["clinical", "short"] to keep research queues
+## out of the list.  Empty offers every partition `sinfo` shows the submitting account.
+# partitions = []
 
 ## sbatch --account
 # account = ""

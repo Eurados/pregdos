@@ -32,7 +32,7 @@ import subprocess
 import sys
 import shutil
 
-from . import (audit, auth, config, ct_table, dicom_intake, executor, overrides, portable, report_pdf,
+from . import (audit, auth, config, ct_table, dicom_intake, executor, overrides, partitions, portable, report_pdf,
                reporting, results, rtdose, structure_metrics, studies, versions)
 from .models import ConversionParameters, ConversionResult
 from .studies import StudyError
@@ -1209,6 +1209,7 @@ def convert():
         study_name=result.study_name,
         run_id=result.run_id,
         selected_structures=result.selected_structures,
+        partition_form=_partition_form(),
     )
 
 
@@ -1310,6 +1311,10 @@ def submit_job():
     if status != NOT_SUBMITTED:
         flash(f"Run {run_id} is {status}; it has been submitted already. Use Rerun to run it again.")
         return redirect(url_for("run_detail", study=study_name, run_id=run_id))
+    partition, refused = _requested_partition()
+    if refused:
+        flash(f"Cannot submit: {refused}")
+        return redirect(url_for("run_detail", study=study_name, run_id=run_id))
 
     # Validate every requested file up front, so a typo cannot start a partial run.
     valid_out_files = []
@@ -1327,7 +1332,7 @@ def submit_job():
             flash("Error: Nothing to submit.")
         return redirect(url_for("upload_files"))
 
-    return _submit_topas_files(study_name, run_id, run_dir, valid_out_files)
+    return _submit_topas_files(study_name, run_id, run_dir, valid_out_files, partition)
 
 
 @app.route("/about")
@@ -1658,6 +1663,8 @@ def run_detail(study, run_id):
     for w in warnings:
         flash(f"Could not read scorer output: {w}")
 
+    can_rerun = status in (executor.COMPLETED, executor.FAILED, executor.CANCELED)
+    can_submit = status == NOT_SUBMITTED and bool(_run_input_files(run_dir))
     return render_template(
         "run_detail.html",
         study=study,
@@ -1672,10 +1679,12 @@ def run_detail(study, run_id):
         backend=info.backend if info else None,
         submitted=info.submitted if info else None,
         can_cancel=status in (executor.RUNNING, executor.QUEUED),
-        can_rerun=status in (executor.COMPLETED, executor.FAILED, executor.CANCELED),
-        can_submit=status == NOT_SUBMITTED and bool(_run_input_files(run_dir)),
+        can_rerun=can_rerun,
+        can_submit=can_submit,
         can_move_up=status == executor.QUEUED and info is not None and info.backend == executor.LOCAL,
         logs=[f["name"] for f in files if f["name"].endswith(".log")],
+        # Read only when there is a form to put it in: `sinfo` is not run on every poll.
+        partition_form=_partition_form(info.partition if info else None) if can_rerun or can_submit else None,
     )
 
 
@@ -1754,8 +1763,63 @@ def _clear_run_outputs(run_dir: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _submit_topas_files(study_name: str, run_id: str, run_dir: Path, out_files: list[str]):
-    """Submit a prepared run directory and flash the user-facing outcome."""
+def _partition_form(selected: str | None = None) -> dict | None:
+    """The partition dropdown of a submit form (#146), or None to show nothing.
+
+    Nothing on the local backend: there is no choice to make.  When ``sinfo`` cannot be read,
+    a note saying where the run goes instead; when nothing on offer is usable, a note saying
+    so (the submission is then refused, see :func:`_requested_partition`).  ``selected`` is
+    preselected when on offer -- a rerun's last partition --, else ``[scheduler] partition``,
+    else SLURM's default.
+    """
+    if executor.select_backend() != executor.SLURM:
+        return None
+    configured = config.load().scheduler.partition.strip()
+    every = partitions.list_partitions()
+    if every is None:
+        return {"options": [], "selected": "",
+                "note": f"Partition: {configured or 'SLURM default'} (the partition list could not be read)."}
+    options = []
+    if partitions.refusal("", every) is None:
+        default = partitions.default_partition(every)
+        options.append({"value": "", "disabled": False,
+                        "label": f"SLURM default ({default.name})" if default else "SLURM default"})
+    for p in partitions.offered(every):
+        described = p.describe()
+        options.append({"value": p.name, "disabled": not p.up,
+                        "label": f"{p.name} — {described}" if described else p.name})
+    enabled = [o["value"] for o in options if not o["disabled"]]
+    chosen = next((v for v in (selected, configured, "") if v is not None and v in enabled),
+                  enabled[0] if enabled else "")
+    note = None if enabled else "No partition this site offers is available, so the run cannot be submitted."
+    return {"options": options, "selected": chosen, "note": note}
+
+
+def _requested_partition() -> tuple[str | None, str | None]:
+    """``(partition, refusal)`` from the submitted form (#146).
+
+    The partition is None when the form posted none, and the run then goes to
+    ``[scheduler] partition`` or SLURM's default, as before.  That target is checked all the
+    same: a form posts no partition when nothing on offer was usable, too.  The list is read
+    again here rather than trusted from the page: a form can be posted by hand, and a
+    partition can go down in between.
+    """
+    if executor.select_backend() != executor.SLURM:
+        return None, None
+    if "partition" in request.form:
+        name = request.form.get("partition", "").strip()
+        return name, partitions.refusal(name, partitions.list_partitions())
+    configured = config.load().scheduler.partition.strip()
+    return None, partitions.refusal(configured, partitions.list_partitions())
+
+
+def _submit_topas_files(study_name: str, run_id: str, run_dir: Path, out_files: list[str],
+                        partition: str | None = None):
+    """Submit a prepared run directory and flash the user-facing outcome.
+
+    ``partition`` is the SLURM partition chosen for the run (#146); None leaves it to
+    ``[scheduler] partition``.
+    """
     # Every way out of this function records one event, so a caller that has already logged a
     # destructive step -- `run.rerun` clears the outputs before getting here -- is never the
     # last word in the journal on whether the work actually started.
@@ -1787,7 +1851,7 @@ def _submit_topas_files(study_name: str, run_id: str, run_dir: Path, out_files: 
         except (LookupError, PermissionError, OSError):
             pass  # not root, or no such account -- submitting as ourselves still works
 
-    info = executor.submit_run(run_dir, topas_files)
+    info = executor.submit_run(run_dir, topas_files, partition)
     # `errors` is how a partial submission reports itself: some fields queued, some refused.
     # Recording only the count that went in would make that look like a clean run.
     audit.event("run.submit" if info.fields else "run.submit.failed",
@@ -1864,6 +1928,11 @@ def rerun_run(study, run_id):
     if blocker:
         flash(f"Cannot submit — {blocker}")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
+    # Checked before anything is cleared: a refused partition must leave the results as they are.
+    partition, refused = _requested_partition()
+    if refused:
+        flash(f"Cannot rerun: {refused}")
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
 
     # `run.rerun` records the destructive half only -- the previous results are gone -- so it
     # is emitted once that has actually happened.  Whether the work then started is a separate
@@ -1871,7 +1940,7 @@ def rerun_run(study, run_id):
     # `run.submit.rejected`).
     _clear_run_outputs(run_dir)
     audit.event("run.rerun", study=study, run=run_id, fields=len(out_files))
-    return _submit_topas_files(study, run_id, run_dir, out_files)
+    return _submit_topas_files(study, run_id, run_dir, out_files, partition)
 
 
 @app.route("/studies/<study>/<run_id>/submit", methods=["POST"])
@@ -1895,7 +1964,11 @@ def submit_converted_run(study, run_id):
     if not out_files:
         flash("No TOPAS field input files found to submit.")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
-    return _submit_topas_files(study, run_id, run_dir, out_files)
+    partition, refused = _requested_partition()
+    if refused:
+        flash(f"Cannot submit: {refused}")
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
+    return _submit_topas_files(study, run_id, run_dir, out_files, partition)
 
 
 @app.route("/studies/<study>/<run_id>/move-up", methods=["POST"])
