@@ -383,3 +383,24 @@ def test_dicomexports_let_scorers_are_kept_as_written_in_a_batched_field(tmp_pat
     assert _INFIELD_BLOCK_LET in result
     assert "Sc/LETd/OutputAfterRun" not in result and "Sc/LETt/OutputAfterRun" not in result
     assert result.endswith(_SOURCES_HEADER + _SOURCES_BODY)
+
+
+def test_append_scorers_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
+    """Read with universal newlines, the rewrite turned the table's CRLF into LF, and its bytes
+    no longer matched the SHA-256 dicomexport recorded (#166)."""
+    import hashlib
+
+    from pregdos import topas_include
+    from pregdos.textio import read_text_exact
+    raw = b"# saved on Windows\r\ns:Ge/Patient/ImagingToMaterialConverter = \"Schneider\"\r\n"
+    sha = hashlib.sha256(raw).hexdigest()
+    p = _make_topas_file(tmp_path)
+    p.write_bytes(b"# BEGIN INCLUDE_INLINE: ../table.txt sha256=" + sha.encode() + b"\n" + raw
+                  + b"\n# END INCLUDE_INLINE: ../table.txt\n" + p.read_bytes())
+
+    append_scorers(str(p), ScorerConfig(scorers=[_make_entry(ScorerType.NEUTRON_DOSE_EQUIV)],
+                                        keep_infield=True))
+
+    table = topas_include.material_table(read_text_exact(p))
+    assert table is not None and table.content.encode() == raw
+    assert "DoseEquivNeutron_fetus" in p.read_text()

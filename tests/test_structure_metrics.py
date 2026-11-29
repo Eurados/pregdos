@@ -466,3 +466,21 @@ def test_an_override_claims_only_the_voxels_no_earlier_override_decides(tmp_path
         ("Implant", 1), ("Body", 1)]
     assert [(o["override"], o["voxel_count"]) for o in payload["structures"]["Body"]["override_overlaps"]] == [
         ("Implant", 1), ("Body", 3)]
+
+
+def test_the_prepass_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
+    """Read with universal newlines, the copy turned CRLF into LF and no longer matched the
+    SHA-256 it carries (#166)."""
+    import hashlib
+
+    from pregdos import topas_include
+    from pregdos.textio import read_text_exact
+    table = "# saved on Windows\r\ns:Ge/Patient/ImagingToMaterialConverter = \"Schneider\"\r\n"
+    topas = tmp_path / "topas_field01.txt"
+    topas.write_bytes(("# generated\n" + _pasted("../table.txt", table) + _GEOMETRY).encode())
+
+    prepass = tmp_path / structure_metrics.write_mask_prepass(topas, ["CTV"])
+
+    copied = topas_include.material_table(read_text_exact(prepass))
+    assert copied is not None and copied.content == table
+    assert hashlib.sha256(copied.content.encode()).hexdigest() == copied.sha256

@@ -1303,9 +1303,12 @@ def submit_job():
         flash("Run directory not found.")
         return redirect(url_for("upload_files"))
 
+    # Only a run that was never submitted.  A finished run submitted again would keep its
+    # outputs, and TOPAS's Increment policy would write each batch next to the old one as
+    # `..._Run_0000_1.csv` (#166).  Rerun clears the outputs first.
     status = _run_status(run_dir)
-    if status in (executor.RUNNING, executor.QUEUED):
-        flash(f"Run {run_id} is already {status}.")
+    if status != NOT_SUBMITTED:
+        flash(f"Run {run_id} is {status}; it has been submitted already. Use Rerun to run it again.")
         return redirect(url_for("run_detail", study=study_name, run_id=run_id))
 
     # Validate every requested file up front, so a typo cannot start a partial run.
@@ -1842,6 +1845,21 @@ def rerun_run(study, run_id):
         flash("No TOPAS field input files found to rerun.")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
 
+    # The export refuses a run whose recorded field has lost its input (#166); rerunning used
+    # to delete that record together with run.json and then record the surviving fields as the
+    # whole run, so the export check could never fire again and a one-field PLAN went out
+    # silently.  Refuse before clearing anything: the outputs are the only remaining record
+    # of what the missing field contributed.
+    lost = sorted(results.run_fields(run_dir) - set(results.field_inputs(run_dir)))
+    if lost:
+        fields = ", ".join(str(number) for number in lost)
+        audit.event("run.rerun.rejected", study=study, run=run_id, reason="missing-input")
+        flash(
+            f"Cannot rerun: the TOPAS input of field(s) {fields} is missing, though the run "
+            f"submitted it, so a rerun would drop it from the plan while still calling the "
+            f"result the whole course. Convert the study again.")
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
+
     blocker = versions.submit_blocker()
     if blocker:
         flash(f"Cannot submit — {blocker}")
@@ -2092,6 +2110,9 @@ def download_rtdose_bundle(study, run_id):
     _, warnings = rtdose.ensure_dose_export(run_dir)
     for warning in warnings:
         flash(f"Could not build the RTDOSE export: {warning}")
+    if warnings:
+        # Never a bundle the export just failed to build (#166).
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
 
     # `<study>__<run id>_rtdose.zip`, on disk as downloaded: the Eclipse users tell bundles apart
     # by it, and the zip unpacks to a folder of the same name (#156, #158).

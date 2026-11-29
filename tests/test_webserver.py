@@ -1540,6 +1540,37 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     assert not (run_dir / rtdose.bundle_name(run_dir)).exists()
 
 
+def test_rerun_refused_when_a_recorded_fields_input_is_missing(client, tmp_path, mocker):
+    """Rerun must not delete the record of a field whose input is gone (#166).
+
+    Clearing run.json first and resubmitting the surviving inputs recorded those as the
+    whole run, so the export's own missing-input refusal could never fire again and a
+    one-field PLAN went out silently where the pre-rerun export had refused.
+    """
+    run_id, run_dir = _completed_run(tmp_path)
+    (run_dir / "run.json").write_text(json.dumps({
+        "backend": "local", "submitted": "2026-07-09T21:05:06",
+        "fields": [
+            {"topas_file": "topas_field01.txt", "ident": "1"},
+            {"topas_file": "topas_field02.txt", "ident": "2"},   # its input has been removed
+        ],
+    }))
+    # Both fields finished, so the run is COMPLETED and rerunning is offered.
+    (run_dir / "topas_field02.exit_code").write_text("0\n")
+    submit = mocker.patch("pregdos.webserver.executor.submit_run")
+
+    resp = client.post(f"/studies/alpha/{run_id}/rerun", follow_redirects=True)
+
+    assert resp.status_code == 200
+    assert b"Cannot rerun" in resp.data and b"field(s) 2" in resp.data
+    submit.assert_not_called()
+    # The record of the missing field, and the outputs that are its only remaining trace,
+    # must still be there for the export's refusal to keep working.
+    assert results.recorded_fields(run_dir) == {1, 2}
+    assert (run_dir / "topas_field01.exit_code").exists()
+    assert (run_dir / results.RUN_METADATA).exists()
+
+
 def test_run_detail_unparseable_csv_warns_not_500(client, tmp_path):
     run_id, run_dir = _completed_run(tmp_path)
     (run_dir / "broken.csv").write_text("# nothing useful\n")
@@ -2176,7 +2207,7 @@ def test_a_completed_run_missing_a_cube_says_the_export_is_incomplete(client, tm
     body = " ".join(client.get(f"/studies/alpha/{run_id}").data.decode().split())
 
     assert "The dose export is unavailable for this run" in body
-    assert "Field 2 produced no dose cube" in body
+    assert "Field 2 of this run has no dose cube, or no TOPAS input." in " ".join(body.split())
     # no button, because the export would refuse
     assert f"/studies/alpha/{run_id}/rtdose" not in body
 
@@ -3397,3 +3428,33 @@ def test_a_run_short_a_let_cube_says_so_instead_of_offering_the_export(client, t
     assert "The dose export is unavailable for this run" in body
     assert "dLET for field(s) 1" in body
     assert f"/studies/alpha/{run_id}/rtdose" not in body
+
+
+# --- Codex review of PR #139 (#166) ---
+
+def test_submit_refuses_a_run_that_was_submitted_already(client, tmp_path, mocker):
+    """Submitted again, a finished run kept its outputs, and TOPAS wrote each batch a second
+    time beside the first.  Rerun is the way, as it clears them."""
+    run_id, run_dir = _dose_only_run(tmp_path)
+    run = mocker.patch("pregdos.executor.subprocess.run")
+    popen = mocker.patch("pregdos.executor.subprocess.Popen")
+
+    resp = client.post("/submit", data={"study_name": "alpha", "run_id": run_id,
+                                        "out_files": "topas_field01.txt"}, follow_redirects=True)
+
+    assert b"it has been submitted already. Use Rerun" in resp.data
+    run.assert_not_called()
+    popen.assert_not_called()
+
+
+def test_a_failed_export_does_not_serve_the_bundle_already_there(client, tmp_path):
+    """The rebuild failed, and the old bundle under the final name went out with HTTP 200."""
+    run_id, run_dir = _dose_only_run(tmp_path)
+    bundle = run_dir / rtdose.bundle_name(run_dir)
+    bundle.write_bytes(b"PK old or damaged bundle")
+    (run_dir / "topas_field02.txt").write_text("second field, no cube\n")
+
+    resp = client.get(f"/studies/alpha/{run_id}/rtdose")
+
+    assert resp.status_code == 302
+    assert not bundle.exists()

@@ -70,6 +70,7 @@ Both are invariant under the deterministic plan scaling.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import statistics
@@ -108,6 +109,9 @@ _INCREMENT_RE = re.compile(r"^(?P<stem>.+?)_(?P<index>\d+)$")
 # `topas_field01_neutron_Fetus_Run_0003`: batch 3 of a sources-mode field, written because
 # PregDos sets OutputAfterRun on its scorers there (#130).  TOPAS then writes no total.
 _BATCH_RE = re.compile(r"^(?P<stem>.+)_Run_(?P<batch>\d+)$")
+#: A batch file written a second time: TOPAS's ``Increment`` policy adds ``_<k>`` when the file
+#: exists, which happens when a finished run is submitted again without clearing (#166).
+_REPEATED_BATCH_RE = re.compile(r"^(?P<stem>.+)_Run_\d+_\d+$")
 
 # dicomexport >= 1.5.0 names its output `<base>_field<NN>.txt`, where NN is the DICOM
 # BeamNumber. `beam_names()` is keyed the same way so the number in the filename lines up
@@ -592,13 +596,40 @@ def field_inputs(run_dir: str | Path) -> Dict[int, Path]:
     return found
 
 
-def run_fields(run_dir: str | Path) -> set:
-    """The field numbers a run has: one generated input each (:func:`field_inputs`).
+#: The run's record of what it submitted (``executor.RUN_METADATA``).  Named here rather than
+#: imported, as the executor imports this module.
+RUN_METADATA = "run.json"
 
-    The inputs, not the results, say which fields there are, so a field with no result at all
-    is still counted -- the same rule as :func:`pregdos.rtdose.missing_field_cubes`.
+
+def recorded_fields(run_dir: str | Path) -> set:
+    """The field numbers ``run.json`` says were submitted; empty before submission.
+
+    The mask pre-pass is not a field.  An unreadable record reads as empty: the inputs on
+    disk then still count (:func:`run_fields`).
     """
-    return set(field_inputs(run_dir))
+    try:
+        raw = json.loads((Path(run_dir) / RUN_METADATA).read_text())
+    except (OSError, ValueError):
+        return set()
+    entries = raw.get("fields") if isinstance(raw, dict) else None
+    numbers = set()
+    for entry in entries if isinstance(entries, list) else []:
+        name = entry.get("topas_file") if isinstance(entry, dict) else None
+        if isinstance(name, str) and (m := _FIELD_INPUT_RE.match(Path(name).name)):
+            numbers.add(int(m.group("number")))
+    return numbers
+
+
+def run_fields(run_dir: str | Path) -> set:
+    """The field numbers a run has: each generated input, and each field ``run.json`` records.
+
+    The inputs and the record, not the results, say which fields there are, so a field with no
+    result at all is still counted -- the same rule as
+    :func:`pregdos.rtdose.missing_field_cubes`.  The record counts too (#166): a field whose
+    input has gone since it was submitted is still a field of the run, and a total or a plan
+    dose without it would describe itself as the whole course.
+    """
+    return set(field_inputs(run_dir)) | recorded_fields(run_dir)
 
 
 def collect_results(run_dir: str | Path, finished: Optional[set] = None) -> Tuple[List[ScorerResult], List[str]]:
@@ -617,6 +648,7 @@ def collect_results(run_dir: str | Path, finished: Optional[set] = None) -> Tupl
     warnings: List[str] = []
 
     batches: Dict[str, List[Tuple[int, Path]]] = {}
+    repeated: set = set()
     for csv_path in sorted(run_dir.glob("*.csv")):
         # TOPAS creates each scorer's file when it sets the scorer up and only writes it at
         # the end of the session, so an empty CSV means "this field has not finished yet",
@@ -626,6 +658,9 @@ def collect_results(run_dir: str | Path, finished: Optional[set] = None) -> Tupl
         # `IfOutputFileAlreadyExists = Increment`, whose data lives in `..._1.csv`.
         if csv_path.stat().st_size == 0:
             continue
+        if (m := _REPEATED_BATCH_RE.match(csv_path.stem)):
+            repeated.add(m.group("stem"))
+            continue
         if (m := _BATCH_RE.match(csv_path.stem)):
             batches.setdefault(m.group("stem"), []).append((int(m.group("batch")), csv_path))
             continue
@@ -633,6 +668,15 @@ def collect_results(run_dir: str | Path, finished: Optional[set] = None) -> Tupl
             results.append(parse_scorer_csv(csv_path))
         except ResultsError as e:
             warnings.append(str(e))
+
+    # Batches written twice cannot be told apart from one run's: neither the old nor the new
+    # set is known to be whole, and each `_<k>` file would otherwise read as a whole field.
+    for stem in sorted(repeated):
+        batches.pop(stem, None)
+        warnings.append(
+            f"{stem}: batch files were written more than once (..._Run_0000_1.csv), so the run "
+            f"was submitted again without clearing its results; this scorer is left out. Use "
+            f"Rerun, which clears them.")
 
     for stem, files in sorted(batches.items()):
         files.sort()

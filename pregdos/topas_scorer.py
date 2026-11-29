@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from . import results
-from .textio import read_text_lenient
+from .textio import read_text_exact, write_text_exact
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +500,7 @@ def append_scorers(topas_file_path: str, config: ScorerConfig) -> None:
         return
 
     path = Path(topas_file_path)
-    content = read_text_lenient(path)
+    content = read_text_exact(path)
 
     # The stem of the TOPAS file (e.g. "topas_field01") is used as the base
     # name for all scorer output files so they land in the TOPAS working dir
@@ -569,7 +569,7 @@ def append_scorers(topas_file_path: str, config: ScorerConfig) -> None:
     if time_features:
         parts.append(time_features)
 
-    path.write_text("".join(parts))
+    write_text_exact(path, "".join(parts))
 
 
 def scorer_config_from_form(form) -> ScorerConfig:

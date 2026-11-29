@@ -1032,3 +1032,40 @@ def test_let_comments_fit_dicom_lo():
     for kind in rtdose.LET_KINDS:
         assert len(rtdose._let_comment("field 99", kind)) <= 64
         assert len(rtdose._plan_name(f"field 99 {kind.label}", "X" * 16, "run_20261127_234016_99")) < 64
+
+
+# --- Codex review of PR #139 (#166) ---
+
+def _record(run, *numbers):
+    """The run.json of a run that submitted these fields, after its mask pre-pass."""
+    import json
+    fields = [{"topas_file": "structure_mask_prepass.txt", "ident": "1"}]
+    fields += [{"topas_file": f"topas_field{n:02d}.txt", "ident": str(n + 1)} for n in numbers]
+    (run / "run.json").write_text(json.dumps({"backend": "local", "submitted": "now", "fields": fields}))
+
+
+def test_a_field_whose_input_is_gone_refuses_the_export(tmp_path, monkeypatch):
+    """Its cube is still there, but it is found through its input: without the record, field 2
+    dropped out and the plan dose was field 1's alone, with no warning."""
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    _record(run, 1, 2)
+    (run / "topas_field02.txt").unlink()
+
+    assert rtdose.missing_field_cubes(run) == [2]
+    with pytest.raises(rtdose.RTDoseError, match=r"TOPAS input of field\(s\) 2 is missing"):
+        rtdose.postprocess(run)
+    assert not (run / rtdose.PLAN_DOSE_NAME).exists()
+
+
+def test_a_failed_rebuild_leaves_no_bundle_to_hand_out(tmp_path, monkeypatch):
+    """A bundle in an older layout was kept under its name when the rebuild failed, and the
+    download route served it."""
+    run = _study(tmp_path, monkeypatch, [_clinical(beam=1), _clinical(beam=2)])
+    (run / rtdose.PLAN_DOSE_NAME).write_bytes(b"old plan dose")
+    (run / rtdose.bundle_name(run)).write_bytes(b"PK old or damaged bundle")
+    (run / "topas_field02.dcm").unlink()
+
+    paths, warnings = rtdose.ensure_dose_export(run)
+
+    assert paths == [] and len(warnings) == 1
+    assert not (run / rtdose.bundle_name(run)).exists()
