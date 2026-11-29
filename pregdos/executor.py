@@ -46,7 +46,7 @@ from pathlib import Path, PureWindowsPath
 from typing import List, Optional
 
 from . import config, portable, provenance, results, structure_metrics, topas_include
-from .textio import read_text_lenient
+from .textio import read_text_exact, read_text_lenient, write_text_exact
 
 # Backend identifiers, also written into run.json.
 SLURM = "slurm"
@@ -159,7 +159,7 @@ def set_history_interval(path: str | os.PathLike, threads: int) -> None:
     run starts, one per spot.
     """
     path = Path(path)
-    content = read_text_lenient(path)
+    content = read_text_exact(path)
     layout = results.parse_plan_scaling(path)
     if layout is None or layout.spot_mode != "sources" or layout.events_per_run <= 0:
         return
@@ -168,7 +168,7 @@ def set_history_interval(path: str | os.PathLike, threads: int) -> None:
     if count == 0:
         replacement = content + f"\ni:Ts/ShowHistoryCountAtInterval = {interval}\n"
     if replacement != content:
-        path.write_text(replacement)
+        write_text_exact(path, replacement)
 
 
 def set_thread_count(path: str | os.PathLike, threads: int) -> None:
@@ -186,14 +186,14 @@ def set_thread_count(path: str | os.PathLike, threads: int) -> None:
     once, so a file that already carries the key has it replaced.
     """
     path = Path(path)
-    content = read_text_lenient(path)
+    content = read_text_exact(path)
     replacement, count = _THREADS_RE.subn(rf"\g<1>{threads}", content, count=1)
     if count == 0:
         # dicomexport always writes the key, but a hand-made input may not.  Order does not
         # matter to TOPAS, so appending is safe -- and still only ever one definition.
         replacement = content + f"\ni:Ts/NumberOfThreads = {threads}\n"
     if replacement != content:
-        path.write_text(replacement)
+        write_text_exact(path, replacement)
 
 
 def field_command(topas_file: str) -> str:

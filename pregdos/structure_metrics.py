@@ -26,7 +26,7 @@ import numpy as np
 import pydicom
 
 from . import ct_table, portable, provenance, results, topas_include
-from .textio import read_text_lenient
+from .textio import read_text_exact, read_text_lenient, write_text_exact
 
 
 MASK_PREPASS_FILE = "structure_mask_prepass.txt"
@@ -130,7 +130,9 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
     # own, say -- is never copied a second time.  The other pasted files (materials for
     # overrides, free TOPAS code) are left out: the masks need the geometry and the table,
     # and free code could add sources or scorers to a pass that must stay cheap.
-    table = topas_include.material_table(source)
+    # Read byte-exact for the copy: a table pasted with CRLF keeps them, and with them the
+    # SHA-256 dicomexport recorded for it (#166).
+    table = topas_include.material_table(read_text_exact(reference_topas))
     own = topas_include.without_inline_includes(source)
     parameters = [
         "includeFile",          # dicomexport 1.x named the table instead of pasting it
@@ -203,7 +205,7 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
             "",
         ]
 
-    (run_dir / PREPASS_FILE).write_text("\n".join(lines).rstrip() + "\n")
+    write_text_exact(run_dir / PREPASS_FILE, "\n".join(lines).rstrip() + "\n")
     return PREPASS_FILE
 
 

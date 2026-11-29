@@ -33,3 +33,22 @@ def read_text_lenient(path: str | Path) -> str:
     name taken from DICOM; keep strict decoding for files PregDos wrote itself.
     """
     return Path(path).read_text(encoding="utf-8", errors="replace")
+
+
+def read_text_exact(path: str | Path) -> str:
+    """A TOPAS input's text, for rewriting in place: every byte kept (#166).
+
+    Line endings stay as they are, and a byte that is not UTF-8 is carried as a surrogate, so
+    :func:`write_text_exact` writes back the very bytes it was not asked to change.  A file
+    dicomexport pasted with CRLF line endings would otherwise turn LF, and no longer match the
+    SHA-256 recorded for it -- which the run's provenance then quotes for bytes TOPAS never
+    read.
+    """
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        return f.read()
+
+
+def write_text_exact(path: str | Path, text: str) -> None:
+    """Write what :func:`read_text_exact` read, byte for byte where it is unchanged."""
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(text)

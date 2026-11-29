@@ -1303,9 +1303,12 @@ def submit_job():
         flash("Run directory not found.")
         return redirect(url_for("upload_files"))
 
+    # Only a run that was never submitted.  A finished run submitted again would keep its
+    # outputs, and TOPAS's Increment policy would write each batch next to the old one as
+    # `..._Run_0000_1.csv` (#166).  Rerun clears the outputs first.
     status = _run_status(run_dir)
-    if status in (executor.RUNNING, executor.QUEUED):
-        flash(f"Run {run_id} is already {status}.")
+    if status != NOT_SUBMITTED:
+        flash(f"Run {run_id} is {status}; it has been submitted already. Use Rerun to run it again.")
         return redirect(url_for("run_detail", study=study_name, run_id=run_id))
 
     # Validate every requested file up front, so a typo cannot start a partial run.
@@ -2092,6 +2095,9 @@ def download_rtdose_bundle(study, run_id):
     _, warnings = rtdose.ensure_dose_export(run_dir)
     for warning in warnings:
         flash(f"Could not build the RTDOSE export: {warning}")
+    if warnings:
+        # Never a bundle the export just failed to build (#166).
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
 
     # `<study>__<run id>_rtdose.zip`, on disk as downloaded: the Eclipse users tell bundles apart
     # by it, and the zip unpacks to a folder of the same name (#156, #158).

@@ -651,3 +651,36 @@ def test_run_fields_are_the_generated_inputs(tmp_path):
     for name in ("topas_field01.txt", "topas_field03.txt", "topas_field10.txt", "structure_mask_prepass.txt"):
         (tmp_path / name).write_text("x")
     assert results.run_fields(tmp_path) == {1, 3, 10}
+
+
+def test_run_fields_counts_a_recorded_field_whose_input_is_gone(tmp_path):
+    """run.json is the record of what was submitted (#166); the mask pre-pass is no field."""
+    import json
+    (tmp_path / "topas_field01.txt").write_text("input")
+    (tmp_path / "run.json").write_text(json.dumps({"fields": [
+        {"topas_file": "structure_mask_prepass.txt"}, {"topas_file": "topas_field01.txt"},
+        {"topas_file": "topas_field02.txt"}]}))
+
+    assert results.run_fields(tmp_path) == {1, 2}
+
+
+def test_run_fields_survives_an_unreadable_record(tmp_path):
+    (tmp_path / "topas_field01.txt").write_text("input")
+    (tmp_path / "run.json").write_text("{not json")
+
+    assert results.run_fields(tmp_path) == {1}
+
+
+def test_batches_written_twice_are_refused_not_read_as_whole_fields(tmp_path):
+    """A finished run submitted again: TOPAS's Increment policy wrote every batch a second
+    time as `..._Run_0000_1.csv`, and each of those read as a whole field (#166)."""
+    _batched_run(tmp_path, runs=3)
+    for k in range(3):
+        (tmp_path / f"topas_field01_dose_to_water_CTV_Run_{k:04d}_1.csv").write_text(
+            (tmp_path / f"topas_field01_dose_to_water_CTV_Run_{k:04d}.csv").read_text())
+
+    found, warnings = results.collect_results(tmp_path)
+
+    assert found == []
+    assert len(warnings) == 1
+    assert "written more than once" in warnings[0] and "Rerun" in warnings[0]

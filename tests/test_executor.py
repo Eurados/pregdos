@@ -936,3 +936,42 @@ def test_run_metadata_is_never_readable_half_written(tmp_path):
 
     assert torn == 0, f"{torn} of {reads} reads saw a half-written run.json"
     assert not list(run_dir.glob("*.tmp")), "a temp file was left behind"
+
+
+# --- Embedded files keep their bytes (#166) ---
+
+_CRLF_TABLE = "# a table saved on Windows\r\ns:Ge/Patient/ImagingToMaterialConverter = \"Schneider\"\r\n\xe6\r\n"
+
+
+def _with_crlf_table(path):
+    """A field input with a pasted CRLF table, as dicomexport writes it: LF lines of its own,
+    the table's bytes as they are, and the SHA-256 of those bytes."""
+    import hashlib
+    raw = _CRLF_TABLE.encode("latin-1")         # one byte that is not UTF-8, too
+    sha = hashlib.sha256(raw).hexdigest()
+    path.write_bytes(
+        b"# BEGIN INCLUDE_INLINE: ../table.txt sha256=" + sha.encode() + b"\n" + raw
+        + b"\n# END INCLUDE_INLINE: ../table.txt\n" + DICOMEXPORT_SETUP.encode())
+    return raw
+
+
+def _pasted_table_bytes(path):
+    from pregdos import topas_include
+    from pregdos.textio import read_text_exact
+    table = topas_include.material_table(read_text_exact(path))
+    assert table is not None
+    return table.content.encode("utf-8", "surrogateescape"), table.sha256
+
+
+def test_thread_count_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
+    import hashlib
+    path = tmp_path / "topas_field01.txt"
+    raw = _with_crlf_table(path)
+
+    executor.set_thread_count(path, 8)
+    executor.set_history_interval(path, 8)
+
+    content, sha = _pasted_table_bytes(path)
+    assert content == raw
+    assert hashlib.sha256(content).hexdigest() == sha
+    assert b"i:Ts/NumberOfThreads                     = 8" in path.read_bytes()

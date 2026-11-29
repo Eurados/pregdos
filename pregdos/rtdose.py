@@ -333,7 +333,7 @@ def field_cubes(run_dir: str | Path) -> list[tuple[int, Path]]:
 
 
 def missing_field_cubes(run_dir: str | Path) -> list[int]:
-    """Field numbers whose TOPAS input exists but whose dose cube does not.
+    """Field numbers of the run (:func:`results.run_fields`) with no dose cube found.
 
     A run reports COMPLETED once every field has *exited cleanly*, which is not the same as
     every field having written its cube: the file can be removed afterwards, or a write can
@@ -341,8 +341,9 @@ def missing_field_cubes(run_dir: str | Path) -> list[int]:
     the PLAN dose silently omits those fields -- while still describing itself as the whole
     course, which is what makes it dangerous rather than merely incomplete.
 
-    The generated inputs are the authority for which fields the run has; :func:`_plan_scale`
-    already treats them that way, so this introduces no second convention.
+    The generated inputs and ``run.json`` together say which fields the run has
+    (:func:`results.run_fields`), so a field whose input has gone counts as missing too: its
+    cube is found through its input (#166).
     """
     expected = results.run_fields(run_dir)
     return sorted(expected - {number for number, _ in field_cubes(run_dir)})
@@ -820,6 +821,9 @@ def ensure_dose_export(run_dir: str | Path) -> Tuple[List[Path], List[str]]:
         # PregDos under a former bundle name (_FORMER_BUNDLE_NAMES) -- is built again.
         if (run_dir / PLAN_DOSE_NAME).is_file() and _bundle_is_current(run_dir / bundle_name(run_dir)):
             return exported_files(run_dir), []
+        # Whatever is there is not to be served: a bundle in an older layout, or a damaged one.
+        # Gone before the rebuild, so a rebuild that fails leaves no bundle to hand out (#166).
+        (run_dir / bundle_name(run_dir)).unlink(missing_ok=True)
 
         if not field_cubes(run_dir):
             return [], []
@@ -882,6 +886,13 @@ def postprocess(run_dir: str | Path) -> List[Path]:
     # Refuse rather than sum what happens to be there.  A PLAN dose short of a field is not a
     # smaller dose, it is a wrong one that describes itself as the whole course -- and it looks
     # entirely plausible in a TPS.  Callers turn this into a message; see ensure_dose_export.
+    # A field the run recorded but whose input is gone has no plan scaling to read, and its
+    # cube is no longer found (#166).  Say which, rather than call it a missing cube.
+    if lost := sorted(results.run_fields(run_dir) - set(results.field_inputs(run_dir))):
+        raise RTDoseError(
+            f"the TOPAS input of field(s) {', '.join(map(str, lost))} is missing, though the run "
+            f"submitted it, so the plan dose would be the sum of the remaining fields only while "
+            f"still describing itself as the whole course. Convert the study again.")
     if missing := missing_field_cubes(run_dir):
         fields = ", ".join(str(number) for number in missing)
         raise RTDoseError(

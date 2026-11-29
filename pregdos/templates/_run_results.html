@@ -141,8 +141,8 @@
          set outright, so say why here rather than offering a button that cannot work. #}
       <div class="hint-box">
         ⚠ <strong>The dose export is unavailable for this run.</strong>
-        Field{{ 's' if missing_cubes|length > 1 }} {{ missing_cubes|join(', ') }} produced no dose
-        cube. A plan dose built from the remaining fields would not be the whole course, though
+        Field{{ 's' if missing_cubes|length > 1 }} {{ missing_cubes|join(', ') }} of this run
+        {{ 'have' if missing_cubes|length > 1 else 'has' }} no dose cube, or no TOPAS input. A plan dose built from the remaining fields would not be the whole course, though
         the exported object would still describe itself as one, so PregDos refuses to build it.
         Rerun the missing field{{ 's' if missing_cubes|length > 1 }}, then export.
       </div>
