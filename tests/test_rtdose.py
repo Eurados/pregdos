@@ -701,7 +701,7 @@ def test_a_run_named_like_the_export_is_refused_before_anything_is_written(tmp_p
 # ``Sc/LETt`` in the field's input, written by TOPAS as ``<input stem>_LETd.dcm``.  The export
 # adds each as plans of their own, in keV/um stored as "Gy": no RBE, no plan scaling.
 
-#: The scorer lines dicomexport 2.1.0rc1 writes with --dlet --tlet, as far as the export reads them.
+#: The scorer lines dicomexport 2.1.0 writes with --dlet --tlet, as far as the export reads them.
 _LET_SCORERS = {
     "LETd": 's:Sc/LETd/Quantity                   = "ProtonLET"\ns:Sc/LETd/WeightBy                   = "Dose"\n',
     "LETt": 's:Sc/LETt/Quantity                   = "ProtonLET"\ns:Sc/LETt/WeightBy                   = "Track"\n',

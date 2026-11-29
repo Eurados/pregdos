@@ -801,10 +801,22 @@ button:focus-visible,
 
 .progress-label {
   display: flex;
-  justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 4px;
+}
+
+/* The beam name follows the file name, and the status keeps to the right.  With
+   space-between, the beam name sat midway between them, so it moved with the status text
+   and was not aligned from row to row.  The file name gets a column wide enough for the
+   pre-pass's (structure_mask_prepass.txt, 26 characters) plus room, so the beam names start
+   at one position and stand clear of it.  A longer basename only pushes its own row on. */
+.progress-label > code {
+  min-width: 30ch;
+}
+
+.progress-label > .hint {
+  margin-left: auto;
 }
 
 .progress-track {
