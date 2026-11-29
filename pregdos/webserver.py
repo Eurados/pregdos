@@ -1845,6 +1845,21 @@ def rerun_run(study, run_id):
         flash("No TOPAS field input files found to rerun.")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
 
+    # The export refuses a run whose recorded field has lost its input (#166); rerunning used
+    # to delete that record together with run.json and then record the surviving fields as the
+    # whole run, so the export check could never fire again and a one-field PLAN went out
+    # silently.  Refuse before clearing anything: the outputs are the only remaining record
+    # of what the missing field contributed.
+    lost = sorted(results.run_fields(run_dir) - set(results.field_inputs(run_dir)))
+    if lost:
+        fields = ", ".join(str(number) for number in lost)
+        audit.event("run.rerun.rejected", study=study, run=run_id, reason="missing-input")
+        flash(
+            f"Cannot rerun: the TOPAS input of field(s) {fields} is missing, though the run "
+            f"submitted it, so a rerun would drop it from the plan while still calling the "
+            f"result the whole course. Convert the study again.")
+        return redirect(url_for("run_detail", study=study, run_id=run_id))
+
     blocker = versions.submit_blocker()
     if blocker:
         flash(f"Cannot submit — {blocker}")

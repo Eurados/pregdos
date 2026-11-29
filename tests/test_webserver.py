@@ -1540,6 +1540,37 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     assert not (run_dir / rtdose.bundle_name(run_dir)).exists()
 
 
+def test_rerun_refused_when_a_recorded_fields_input_is_missing(client, tmp_path, mocker):
+    """Rerun must not delete the record of a field whose input is gone (#166).
+
+    Clearing run.json first and resubmitting the surviving inputs recorded those as the
+    whole run, so the export's own missing-input refusal could never fire again and a
+    one-field PLAN went out silently where the pre-rerun export had refused.
+    """
+    run_id, run_dir = _completed_run(tmp_path)
+    (run_dir / "run.json").write_text(json.dumps({
+        "backend": "local", "submitted": "2026-07-09T21:05:06",
+        "fields": [
+            {"topas_file": "topas_field01.txt", "ident": "1"},
+            {"topas_file": "topas_field02.txt", "ident": "2"},   # its input has been removed
+        ],
+    }))
+    # Both fields finished, so the run is COMPLETED and rerunning is offered.
+    (run_dir / "topas_field02.exit_code").write_text("0\n")
+    submit = mocker.patch("pregdos.webserver.executor.submit_run")
+
+    resp = client.post(f"/studies/alpha/{run_id}/rerun", follow_redirects=True)
+
+    assert resp.status_code == 200
+    assert b"Cannot rerun" in resp.data and b"field(s) 2" in resp.data
+    submit.assert_not_called()
+    # The record of the missing field, and the outputs that are its only remaining trace,
+    # must still be there for the export's refusal to keep working.
+    assert results.recorded_fields(run_dir) == {1, 2}
+    assert (run_dir / "topas_field01.exit_code").exists()
+    assert (run_dir / results.RUN_METADATA).exists()
+
+
 def test_run_detail_unparseable_csv_warns_not_500(client, tmp_path):
     run_id, run_dir = _completed_run(tmp_path)
     (run_dir / "broken.csv").write_text("# nothing useful\n")
