@@ -301,13 +301,15 @@ def _field_memory(run_dir: Path, topas_file: str, ct_cache: dict) -> field_memor
     key = (str(dicom_dir), low, high)
     if key not in ct_cache:
         series = structure_metrics._ct_series(dicom_dir)
-        ct_cache[key] = (math.prod(series.shape), field_memory.ct_materials(series, low, high))
-    voxels, materials = ct_cache[key]
+        ct_cache[key] = (series.shape[::-1], field_memory.ct_materials(series, low, high))
+    ct_shape, materials = ct_cache[key]
+    voxels = math.prod(ct_shape)
     dose_grid = value(text, "Ge/Patient/CloneRTDoseGridFrom")
-    dose_bins = field_memory.dose_grid_bins(structure_metrics._resolve_topas_path(run_dir, dose_grid)) \
-        if dose_grid else 0
-    scorer_bytes = sum(s.bytes for s in field_memory.scorers(text, voxels, dose_bins))
-    return field_memory.FieldMemory(fixed=field_memory.fixed_bytes(voxels, materials), scorers=scorer_bytes)
+    dose_shape = field_memory.dose_grid_shape(structure_metrics._resolve_topas_path(run_dir, dose_grid)) \
+        if dose_grid else (0, 0, 0)
+    scorer_bytes = sum(s.bytes for s in field_memory.scorers(text, ct_shape, dose_shape))
+    fixed = field_memory.fixed_bytes(voxels, materials, len(field_memory.structure_names(text)))
+    return field_memory.FieldMemory(fixed=fixed, scorers=scorer_bytes)
 
 
 def field_command(topas_file: str) -> str:

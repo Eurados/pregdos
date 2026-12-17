@@ -9,11 +9,6 @@
     {% include "_run_progress.html" %}
   </div>
 
-  {# How the fields were started: fewer threads than asked for, to fit the memory (#175). #}
-  {% for note in run_notes %}
-    <p class="hint">{{ note }}</p>
-  {% endfor %}
-
   {% if status == 'failed' and logs %}
     <p class="hint">The run failed. Check the log for the reason:
       {% for log in logs %}
