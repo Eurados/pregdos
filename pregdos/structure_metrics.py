@@ -12,6 +12,11 @@ scorer.  A full-CT scorer costs 16 bytes a voxel while it runs (master and worke
 a double each), and all of them were held at once in a single run: 35 structures of a
 512x512x658 CT need about 90 GB.  One at a time, the peak is one structure's.
 
+The metrics are computed in the web request that first needs them, so they keep memory down
+too: the CT is converted to densities a slice at a time and kept as ``float32``, and each
+mask is a boolean read once from TOPAS's ``float64`` file, which is then replaced by a
+bit-packed one (``structure_mask_<structure>.npz``).  About 6 bytes a voxel, where it was 50.
+
 The mass comes from the CT numbers alone.  Where a material override (#126) lies inside a
 scored structure, TOPAS uses the override's material there and the mass does not know it.
 The pre-pass therefore also masks each overridden structure, and the metrics record how much
@@ -24,9 +29,10 @@ from __future__ import annotations
 import json
 import math
 import re
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import numpy as np
 import pydicom
@@ -281,50 +287,88 @@ def _run_overrides(run_dir: Path) -> list[tuple[str, str]]:
 
 
 @dataclass(slots=True)
+class CTSeries:
+    """The CT slices in patient order, their pixels not yet read."""
+
+    paths: list[Path]
+    shape: tuple[int, int, int]
+    voxel_volume_cm3: float
+
+    def hu_slices(self) -> Iterator[np.ndarray]:
+        """Each slice's CT numbers, read one file at a time."""
+        for path in self.paths:
+            ds = pydicom.dcmread(path)
+            slope = float(getattr(ds, "RescaleSlope", 1.0))
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+            hu = ds.pixel_array.astype(np.float64) * slope + intercept
+            if hu.shape != self.shape[1:]:
+                raise StructureMetricsError(
+                    f"CT slice {path.name} is {hu.shape[0]}x{hu.shape[1]}, "
+                    f"the others {self.shape[1]}x{self.shape[2]}")
+            yield hu
+
+
+@dataclass(slots=True)
 class CTData:
-    hu: np.ndarray
+    densities: np.ndarray
+    """Mass density in g/cm³ per CT voxel, ``float32``, indexed (slice, row, column)."""
     voxel_volume_cm3: float
     dicom_directory: Path
 
 
-def _load_ct(dicom_dir: Path) -> CTData:
+def _ct_series(dicom_dir: Path) -> CTSeries:
+    """The CT slices of ``dicom_dir``, sorted along the slice normal, from their headers."""
     slices = []
     for path in sorted(dicom_dir.glob("*.dcm")):
         try:
-            ds = pydicom.dcmread(path)
+            ds = pydicom.dcmread(path, stop_before_pixels=True)
         except Exception:
             continue
         if getattr(ds, "Modality", None) == "CT":
-            slices.append(ds)
+            slices.append((path, ds))
     if not slices:
         raise StructureMetricsError(f"no CT slices found in {dicom_dir}")
 
-    row_dir = np.asarray(slices[0].ImageOrientationPatient[:3], dtype=float)
-    col_dir = np.asarray(slices[0].ImageOrientationPatient[3:], dtype=float)
+    first = slices[0][1]
+    row_dir = np.asarray(first.ImageOrientationPatient[:3], dtype=float)
+    col_dir = np.asarray(first.ImageOrientationPatient[3:], dtype=float)
     normal = np.cross(row_dir, col_dir)
-    slices.sort(key=lambda ds: float(np.dot(np.asarray(ds.ImagePositionPatient, dtype=float), normal)))
 
-    arrays = []
-    for ds in slices:
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-        arrays.append(ds.pixel_array.astype(np.float64) * slope + intercept)
-    hu = np.stack(arrays, axis=0)
+    def position(ds) -> float:
+        return float(np.dot(np.asarray(ds.ImagePositionPatient, dtype=float), normal))
 
-    row_spacing = float(slices[0].PixelSpacing[0])
-    col_spacing = float(slices[0].PixelSpacing[1])
-    positions = [float(np.dot(np.asarray(ds.ImagePositionPatient, dtype=float), normal)) for ds in slices]
+    slices.sort(key=lambda item: position(item[1]))
+    positions = [position(ds) for _, ds in slices]
     if len(positions) > 1:
         slice_spacing = float(np.median(np.diff(positions)))
     else:
-        slice_spacing = float(getattr(slices[0], "SliceThickness", 1.0))
-    voxel_volume_cm3 = abs(row_spacing * col_spacing * slice_spacing) / 1000.0
-    return CTData(hu=hu, voxel_volume_cm3=voxel_volume_cm3, dicom_directory=dicom_dir)
+        slice_spacing = float(getattr(first, "SliceThickness", 1.0))
+    row_spacing = float(first.PixelSpacing[0])
+    col_spacing = float(first.PixelSpacing[1])
+    return CTSeries(
+        paths=[path for path, _ in slices],
+        shape=(len(slices), int(first.Rows), int(first.Columns)),
+        voxel_volume_cm3=abs(row_spacing * col_spacing * slice_spacing) / 1000.0,
+    )
 
 
-def _density_from_hu(hu: np.ndarray, material_table: topas_include.InlineInclude | Path) -> np.ndarray:
-    """Mass density per voxel, from the table pasted into a field input or, for a run
-    converted by dicomexport 1.x, the file its ``includeFile`` names.
+def _load_ct(dicom_dir: Path, table: ct_table.SchneiderTable) -> CTData:
+    """The CT as mass densities, converted a slice at a time.
+
+    Only the densities are kept, as ``float32``: 4 bytes a voxel, where holding the CT
+    numbers and the lookup's temporaries for the whole volume took about 50 (#175).
+    """
+    series = _ct_series(dicom_dir)
+    densities = np.empty(series.shape, dtype=np.float32)
+    for index, hu in enumerate(series.hu_slices()):
+        densities[index] = table.density(hu)
+    return CTData(densities=densities, voxel_volume_cm3=series.voxel_volume_cm3,
+                  dicom_directory=dicom_dir)
+
+
+def _schneider_table(material_table: topas_include.InlineInclude | Path) -> ct_table.SchneiderTable:
+    """The table pasted into a field input or, for a run converted by dicomexport 1.x, the
+    file its ``includeFile`` names, checked.
 
     The table is checked as TOPAS would read it (:mod:`pregdos.ct_table`, #131): the correction
     vector starts at the table's own ``MinImagingValue``, not at a guess.  A table TOPAS would
@@ -337,7 +381,7 @@ def _density_from_hu(hu: np.ndarray, material_table: topas_include.InlineInclude
         text = read_text_lenient(material_table)
         name = str(material_table)
     try:
-        return ct_table.parse(text).density(hu)
+        return ct_table.parse(text)
     except ct_table.TableError as e:
         raise StructureMetricsError(f"CT-number-to-material table {name}: {e}") from e
 
@@ -434,7 +478,7 @@ def _run_material_table(run_dir: Path, prepass_text: str):
 
 
 def compute_metrics(run_dir: str | Path) -> dict:
-    """Compute and write ``structure_metrics.json`` from pre-pass binary masks."""
+    """Compute and write ``structure_metrics.json`` from the pre-pass masks."""
     run_dir = Path(run_dir)
     prepass = run_dir / PREPASS_FILE
     if not prepass.is_file():
@@ -443,12 +487,12 @@ def compute_metrics(run_dir: str | Path) -> dict:
     structures = _prepass_structures(run_dir)
     dicom_dir = _resolve_topas_path(run_dir, parameter_value(text, "Ge/Patient/DicomDirectory"))
     pasted, material_table = _run_material_table(run_dir, text)
-    ct = _load_ct(dicom_dir)
-    densities = _density_from_hu(ct.hu, material_table)
+    ct = _load_ct(dicom_dir, _schneider_table(material_table))
+    densities = ct.densities
 
-    patient_voxels = int(ct.hu.size)
+    patient_voxels = int(densities.size)
     patient_volume = patient_voxels * ct.voxel_volume_cm3
-    patient_mass = float(densities.sum() * ct.voxel_volume_cm3)
+    patient_mass = float(densities.sum(dtype=np.float64) * ct.voxel_volume_cm3)
 
     payload = {
         "source": "TOPAS SetBinToMinusOneIfNotInRTStructure pre-pass",
@@ -456,7 +500,7 @@ def compute_metrics(run_dir: str | Path) -> dict:
         "dicom_directory": str(dicom_dir),
         "material_table": pasted.path if pasted else str(material_table),
         "material_table_sha256": pasted.sha256 if pasted else "",
-        "ct_shape_zyx": list(ct.hu.shape),
+        "ct_shape_zyx": list(densities.shape),
         "voxel_volume_cm3": ct.voxel_volume_cm3,
         "patient": {
             "voxel_count": patient_voxels,
@@ -467,15 +511,6 @@ def compute_metrics(run_dir: str | Path) -> dict:
         "structures": {},
     }
 
-    def read_mask(safe: str) -> np.ndarray | None:
-        mask_path = run_dir / f"structure_mask_{safe}.bin"
-        if not mask_path.is_file() or mask_path.stat().st_size == 0:
-            return None
-        mask_raw = np.fromfile(mask_path, dtype="<f8")
-        if mask_raw.size != ct.hu.size:
-            raise StructureMetricsError(f"{mask_path.name} has {mask_raw.size} bins, expected {ct.hu.size}")
-        return mask_raw.reshape(ct.hu.shape) >= 0
-
     # Where overrides overlap, TOPAS uses the first one given, which is the header's order.  So
     # each override's mask is reduced to the voxels it actually decides: an enclosing water
     # override listed after a steel implant does not claim the implant's voxels (Codex review
@@ -484,20 +519,21 @@ def compute_metrics(run_dir: str | Path) -> dict:
     override_masks = []
     claimed = None
     for roi, material in _run_overrides(run_dir):
-        if roi not in masked or (mask := read_mask(masked[roi])) is None:
+        if roi not in masked or (mask := _read_mask(run_dir, masked[roi], densities.shape)) is None:
             continue
         override_masks.append((roi, material, mask if claimed is None else mask & ~claimed))
         claimed = mask.copy() if claimed is None else claimed | mask
 
     for structure, safe in structures:
-        mask = read_mask(safe)
+        mask = _read_mask(run_dir, safe, densities.shape)
         if mask is None:
             continue
-        voxels = int(mask.sum())
+        voxels = int(np.count_nonzero(mask))
         volume = voxels * ct.voxel_volume_cm3
-        mass = float(densities[mask].sum() * ct.voxel_volume_cm3) if voxels else 0.0
+        # where= sums in place: indexing with the mask would copy the structure's densities.
+        mass = float(np.sum(densities, where=mask, dtype=np.float64) * ct.voxel_volume_cm3) if voxels else 0.0
         payload["structures"][structure] = {
-            "mask_file": f"structure_mask_{safe}.bin",
+            "mask_file": mask_file(safe),
             "voxel_count": voxels,
             "volume_cm3": volume,
             "mass_g": mass,
@@ -509,6 +545,84 @@ def compute_metrics(run_dir: str | Path) -> dict:
 
     _write_metrics(run_dir, payload)
     return payload
+
+
+def mask_file(safe: str) -> str:
+    """The structure mask as PregDos keeps it: one bit a CT voxel (#175)."""
+    return f"structure_mask_{safe}.npz"
+
+
+def _topas_mask_file(safe: str) -> str:
+    """The mask as the pre-pass writes it: one ``float64`` a CT voxel, -1 outside."""
+    return f"structure_mask_{safe}.bin"
+
+
+def _has_mask(run_dir: Path, safe: str) -> bool:
+    return (run_dir / mask_file(safe)).is_file() or (run_dir / _topas_mask_file(safe)).is_file()
+
+
+def _read_mask(run_dir: Path, safe: str, shape: tuple[int, ...]) -> np.ndarray | None:
+    """One structure's mask as booleans, or None when the pre-pass left none.
+
+    The first read compacts TOPAS's file: a structure's membership is one bit a voxel, and
+    TOPAS writes it as a ``float64``, 1.4 GB for a 512x512x658 CT.  The compact file is
+    written whole before TOPAS's is removed, so a crash in between leaves one of the two to
+    read, never neither -- deleting the masks outright once lost a structure's metrics.
+    """
+    compact = run_dir / mask_file(safe)
+    topas = run_dir / _topas_mask_file(safe)
+    if compact.is_file():
+        mask = _load_compact_mask(compact, shape)
+    elif topas.is_file() and topas.stat().st_size:
+        mask = _mask_from_topas(topas, shape)
+        _save_compact_mask(compact, mask)
+    else:
+        return None
+    topas.unlink(missing_ok=True)
+    topas.with_suffix(".binheader").unlink(missing_ok=True)
+    return mask
+
+
+#: ``float64`` values read at a time when compacting a TOPAS mask: 64 MiB.
+_TOPAS_MASK_CHUNK = 1 << 23
+
+
+def _mask_from_topas(path: Path, shape: tuple[int, ...]) -> np.ndarray:
+    """Membership from the sign of each TOPAS bin, read in chunks rather than whole."""
+    count = math.prod(shape)
+    size = path.stat().st_size
+    if size != 8 * count:
+        raise StructureMetricsError(f"{path.name} has {size // 8} bins, expected {count}")
+    mask = np.empty(count, dtype=bool)
+    with path.open("rb") as stream:
+        for start in range(0, count, _TOPAS_MASK_CHUNK):
+            values = np.fromfile(stream, dtype="<f8", count=min(_TOPAS_MASK_CHUNK, count - start))
+            if values.size == 0:
+                raise StructureMetricsError(f"{path.name} ended early, at bin {start}")
+            np.greater_equal(values, 0, out=mask[start:start + values.size])
+    return mask.reshape(shape)
+
+
+def _save_compact_mask(path: Path, mask: np.ndarray) -> None:
+    """Write ``bits`` (``np.packbits`` of the C-ordered mask) and ``shape``, atomically."""
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    with tmp.open("wb") as stream:
+        np.savez_compressed(stream, bits=np.packbits(mask, axis=None),
+                            shape=np.asarray(mask.shape, dtype=np.int64))
+    tmp.replace(path)
+
+
+def _load_compact_mask(path: Path, shape: tuple[int, ...]) -> np.ndarray:
+    count = math.prod(shape)
+    try:
+        with np.load(path) as stored:
+            stored_shape = tuple(int(n) for n in stored["shape"])
+            bits = stored["bits"]
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        raise StructureMetricsError(f"{path.name} is unreadable: {e}") from e
+    if stored_shape != tuple(shape) or bits.size != (count + 7) // 8:
+        raise StructureMetricsError(f"{path.name} is a {stored_shape} mask, the CT is {tuple(shape)}")
+    return np.unpackbits(bits, count=count).view(bool).reshape(shape)
 
 
 def _override_overlaps(mask: np.ndarray, override_masks, voxel_volume_cm3: float) -> list[dict]:
@@ -561,7 +675,7 @@ def _usable_cache(run_dir: Path) -> tuple[dict, list[str]] | None:
     missing = [name for name, _ in structures if name not in have]
     if not missing:
         return metrics, []
-    if not any((run_dir / f"structure_mask_{safe}.bin").is_file() for _, safe in structures):
+    if not any(_has_mask(run_dir, safe) for _, safe in structures):
         return metrics, [
             "structure metrics are missing for " + ", ".join(missing)
             + "; re-run the structure mask pre-pass to restore them"

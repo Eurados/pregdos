@@ -138,12 +138,11 @@ def test_compute_metrics_takes_the_table_from_a_field_not_the_prepass(tmp_path, 
     (tmp_path / "structure_mask_CTV.bin").write_bytes(
         np.array([-1.0, 0.0, 0.0, 0.0], dtype="<f8").tobytes())
     hu = np.array([[[-1000.0, 0.0], [40.0, 1000.0]]])
-    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d: structure_metrics.CTData(
-        hu=hu, voxel_volume_cm3=1.0, dicom_directory=tmp_path))
+    _patch_ct_numbers(monkeypatch, hu)
 
     payload = structure_metrics.compute_metrics(tmp_path)
 
-    expected = structure_metrics._density_from_hu(hu, shipped)
+    expected = structure_metrics._schneider_table(shipped).density(hu)
     assert payload["structures"]["CTV"]["mass_g"] == pytest.approx(expected.ravel()[1:].sum())
     assert payload["material_table"] == "../site.txt"
 
@@ -165,12 +164,11 @@ def test_compute_metrics_reads_densities_from_the_pasted_table(tmp_path, monkeyp
     (tmp_path / "structure_mask_CTV.bin").write_bytes(
         np.array([-1.0, 0.0, 0.0, 0.0], dtype="<f8").tobytes())
     hu = np.array([[[-1000.0, 0.0], [40.0, 1000.0]]])
-    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d: structure_metrics.CTData(
-        hu=hu, voxel_volume_cm3=1.0, dicom_directory=tmp_path))
+    _patch_ct_numbers(monkeypatch, hu)
 
     payload = structure_metrics.compute_metrics(tmp_path)
 
-    expected = structure_metrics._density_from_hu(hu, shipped)
+    expected = structure_metrics._schneider_table(shipped).density(hu)
     assert payload["structures"]["CTV"]["mass_g"] == pytest.approx(expected.ravel()[1:].sum())
     assert payload["material_table"] == "../gone.txt"
     assert len(payload["material_table_sha256"]) == 64
@@ -207,11 +205,11 @@ def _prepass_with_masks(tmp_path, structures=("CTV", "fetus")):
         (tmp_path / f"structure_mask_{name}.binheader").write_text("header\n")
 
 
-def test_compute_metrics_writes_the_json_and_keeps_the_masks(tmp_path, monkeypatch):
-    """The masks stay: they cost only disk, and the run directory is reaped on retention.
+def test_compute_metrics_writes_the_json_and_keeps_the_masks_compact(tmp_path, monkeypatch):
+    """The masks stay, one bit a voxel; only TOPAS's float64 copy goes (#175).
 
-    Deleting them once looked like a cheap win and instead lost a structure's metrics for
-    good when two page renders computed at the same time."""
+    Deleting them outright once looked like a cheap win and instead lost a structure's
+    metrics for good when two page renders computed at the same time."""
     import numpy as np
 
     _prepass_with_masks(tmp_path, structures=("CTV",))
@@ -224,10 +222,7 @@ def test_compute_metrics_writes_the_json_and_keeps_the_masks(tmp_path, monkeypat
     (tmp_path / "structure_mask_CTV.bin").write_bytes(
         np.array([-1.0, 0.0, 0.0, 0.0], dtype="<f8").tobytes())
 
-    ct = structure_metrics.CTData(
-        hu=np.zeros((1, 2, 2)), voxel_volume_cm3=1.0, dicom_directory=tmp_path)
-    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d: ct)
-    monkeypatch.setattr(structure_metrics, "_density_from_hu", lambda hu, _t: np.ones_like(hu))
+    _patch_ct(monkeypatch, tmp_path)
 
     payload = structure_metrics.compute_metrics(tmp_path)
 
@@ -235,15 +230,30 @@ def test_compute_metrics_writes_the_json_and_keeps_the_masks(tmp_path, monkeypat
     reloaded = structure_metrics.load_metrics(tmp_path)
     assert reloaded is not None
     assert reloaded["structures"]["CTV"]["voxel_count"] == 3
-    assert (tmp_path / "structure_mask_CTV.bin").exists()
+    assert payload["structures"]["CTV"]["mask_file"] == "structure_mask_CTV.npz"
+    assert (tmp_path / "structure_mask_CTV.npz").exists()
+    assert not (tmp_path / "structure_mask_CTV.bin").exists()
+    assert not (tmp_path / "structure_mask_CTV.binheader").exists()
+
+    # The compact mask alone gives the same metrics.
+    (tmp_path / structure_metrics.METRICS_FILE).unlink()
+    assert structure_metrics.compute_metrics(tmp_path)["structures"] == payload["structures"]
 
 
 def _patch_ct(monkeypatch, tmp_path, shape=(1, 2, 2)):
+    """A CT of unit densities; the run's table is not read."""
     import numpy as np
     ct = structure_metrics.CTData(
-        hu=np.zeros(shape), voxel_volume_cm3=1.0, dicom_directory=tmp_path)
-    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d: ct)
-    monkeypatch.setattr(structure_metrics, "_density_from_hu", lambda hu, _t: np.ones_like(hu))
+        densities=np.ones(shape, dtype=np.float32), voxel_volume_cm3=1.0, dicom_directory=tmp_path)
+    monkeypatch.setattr(structure_metrics, "_schneider_table", lambda _t: None)
+    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d, _t: ct)
+
+
+def _patch_ct_numbers(monkeypatch, hu):
+    """A CT holding these CT numbers; the densities come from the run's own table."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(structure_metrics, "_ct_series", lambda _d: SimpleNamespace(
+        shape=hu.shape, voxel_volume_cm3=1.0, hu_slices=lambda: iter(hu)))
 
 
 def test_ensure_metrics_recomputes_an_incomplete_cache_while_masks_remain(tmp_path, monkeypatch):
@@ -294,10 +304,7 @@ def test_compute_metrics_rejects_a_mask_that_does_not_match_the_ct(tmp_path, mon
     (tmp_path / "structure_mask_CTV.bin").write_bytes(
         np.array([0.0, 0.0], dtype="<f8").tobytes())      # 2 bins, CT has 4
 
-    ct = structure_metrics.CTData(
-        hu=np.zeros((1, 2, 2)), voxel_volume_cm3=1.0, dicom_directory=tmp_path)
-    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d: ct)
-    monkeypatch.setattr(structure_metrics, "_density_from_hu", lambda hu, _t: np.ones_like(hu))
+    _patch_ct(monkeypatch, tmp_path)
 
     with pytest.raises(structure_metrics.StructureMetricsError):
         structure_metrics.compute_metrics(tmp_path)
@@ -440,8 +447,6 @@ def test_ensure_metrics_reports_failed_prepass(tmp_path):
 def test_a_table_topas_would_read_out_of_bounds_gives_no_mass(tmp_path):
     """#131: rather than a mass that disagrees with the run.  The old parser guessed where the
     correction vector starts; this table's sections start at -1024 without MinImagingValue."""
-    import numpy as np
-
     table = tmp_path / "SPRtoMaterial.txt"
     table.write_text(
         's:Ge/Patient/ImagingToMaterialConverter = "Schneider"\n'
@@ -452,7 +457,7 @@ def test_a_table_topas_would_read_out_of_bounds_gives_no_mass(tmp_path):
         "uv:Ge/Patient/DensityCorrection = 2 1.0 1.0\n")
 
     with pytest.raises(structure_metrics.StructureMetricsError, match="MinImagingValue = -1024"):
-        structure_metrics._density_from_hu(np.zeros(3), table)
+        structure_metrics._schneider_table(table)
 
 
 # --- Overrides inside scored structures (Codex review of #132) ---------------------------------
@@ -559,3 +564,94 @@ def test_an_override_claims_only_the_voxels_no_earlier_override_decides(tmp_path
         ("Implant", 1), ("Body", 1)]
     assert [(o["override"], o["voxel_count"]) for o in payload["structures"]["Body"]["override_overlaps"]] == [
         ("Implant", 1), ("Body", 3)]
+
+
+# --- Memory and disk of the metrics (#175) ------------------------------------------------------
+
+def test_a_topas_mask_is_read_in_chunks_and_kept_as_bits(tmp_path, monkeypatch):
+    import numpy as np
+
+    values = np.array([-1.0, 0.0, 3.0, -1.0, -1.0, 0.0, -1.0, 7.0, 0.0], dtype="<f8")
+    (tmp_path / "structure_mask_CTV.bin").write_bytes(values.tobytes())
+    monkeypatch.setattr(structure_metrics, "_TOPAS_MASK_CHUNK", 2)   # chunks end mid-row
+
+    mask = structure_metrics._read_mask(tmp_path, "CTV", (1, 3, 3))
+
+    expected = values.reshape(1, 3, 3) >= 0
+    assert mask.dtype == bool and (mask == expected).all()
+    assert not (tmp_path / "structure_mask_CTV.bin").exists()
+    # 9 voxels pack into 2 bytes; reading the compact file gives the mask back.
+    with np.load(tmp_path / "structure_mask_CTV.npz") as stored:
+        assert stored["bits"].size == 2 and list(stored["shape"]) == [1, 3, 3]
+    assert (structure_metrics._read_mask(tmp_path, "CTV", (1, 3, 3)) == expected).all()
+
+
+def test_a_compaction_cut_short_still_leaves_a_mask(tmp_path):
+    """Stopped after the compact file was in place but before TOPAS's went: the compact one
+    is read and the other is tidied away.  A half-written compact file never takes its name."""
+    import numpy as np
+
+    structure_metrics._save_compact_mask(
+        tmp_path / "structure_mask_CTV.npz", np.array([[[True, False], [False, True]]]))
+    (tmp_path / "structure_mask_CTV.bin").write_bytes(np.zeros(4, dtype="<f8").tobytes())
+    (tmp_path / "structure_mask_CTV.binheader").write_text("header\n")
+
+    mask = structure_metrics._read_mask(tmp_path, "CTV", (1, 2, 2))
+
+    assert mask.ravel().tolist() == [True, False, False, True]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["structure_mask_CTV.npz"]
+
+
+def test_a_compact_mask_for_another_grid_is_refused(tmp_path):
+    import numpy as np
+
+    structure_metrics._save_compact_mask(tmp_path / "structure_mask_CTV.npz", np.ones((1, 2, 2), bool))
+
+    with pytest.raises(structure_metrics.StructureMetricsError, match="the CT is"):
+        structure_metrics._read_mask(tmp_path, "CTV", (2, 2, 2))
+
+
+def _write_ct_slice(path, z, pixels, slope=1.0, intercept=0.0):
+    import numpy as np
+    from pydicom.dataset import Dataset, FileMetaDataset
+    from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = CTImageStorage
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = Dataset()
+    ds.file_meta = meta
+    ds.SOPClassUID, ds.SOPInstanceUID = CTImageStorage, meta.MediaStorageSOPInstanceUID
+    ds.Modality = "CT"
+    ds.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+    ds.ImagePositionPatient = [0, 0, z]
+    ds.PixelSpacing = [2.0, 0.5]
+    ds.RescaleSlope, ds.RescaleIntercept = slope, intercept
+    ds.Rows, ds.Columns = pixels.shape
+    ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+    ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+    ds.PixelData = np.asarray(pixels, dtype="<i2").tobytes()
+    ds.save_as(path, enforce_file_format=True)
+
+
+def test_the_ct_is_converted_to_densities_a_slice_at_a_time_in_patient_order(tmp_path):
+    """Files named against the slice order, a rescale, and a stray non-CT file."""
+    from pathlib import Path
+
+    import dicomexport
+    import numpy as np
+
+    table = structure_metrics._schneider_table(
+        Path(dicomexport.__file__).parent / "defaults/ct_to_material/HUtoMaterialSchneider.txt")
+    stored = {3.0: [[0, 500], [1000, 1500]], 0.0: [[100, 200], [300, 400]], 6.0: [[2000, 0], [0, 2000]]}
+    for name, z in zip(("a.dcm", "b.dcm", "c.dcm"), (6.0, 3.0, 0.0)):
+        _write_ct_slice(tmp_path / name, z, np.array(stored[z]), slope=2.0, intercept=-1000.0)
+    (tmp_path / "zz_rtstruct.dcm").write_bytes(b"not a CT")
+
+    ct = structure_metrics._load_ct(tmp_path, table)
+
+    hu = np.array([stored[z] for z in (0.0, 3.0, 6.0)], dtype=float) * 2.0 - 1000.0
+    assert ct.densities.dtype == np.float32
+    assert ct.densities == pytest.approx(table.density(hu), rel=1e-6)
+    assert ct.voxel_volume_cm3 == pytest.approx(2.0 * 0.5 * 3.0 / 1000.0)

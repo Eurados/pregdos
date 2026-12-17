@@ -1759,7 +1759,7 @@ def _clear_run_outputs(run_dir: Path) -> None:
             or path.name == rtdose.bundle_name(run_dir)
         ):
             path.unlink(missing_ok=True)
-        elif path.name.startswith("structure_mask_") and path.suffix in (".bin", ".binheader"):
+        elif path.name.startswith("structure_mask_") and path.suffix in (".bin", ".binheader", ".npz"):
             path.unlink(missing_ok=True)
 
 
