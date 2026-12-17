@@ -212,13 +212,13 @@ shows the partition next to the backend, and the CSV and PDF reports show it und
 
 TOPAS keeps a copy of every scored grid for each thread, plus one more. A field on many
 threads can therefore need several times the memory of the same field on one. Before a field
-starts, PregDos estimates its memory from the CT, the materials TOPAS will make from it and
-the scored grids, and lowers the thread count until the estimate fits:
+starts, PregDos estimates its memory from the CT, the materials TOPAS will make from it, the
+structures it scores or overrides, and the scored grids, and lowers the thread count until the estimate fits:
 
 - on the local backend, what the machine has free when the run starts, less 2 GiB for the web
   process;
-- on SLURM, `[scheduler] memory`. When `memory` is empty, PregDos does not know the job's
-  limit and leaves the thread count alone.
+- on SLURM, `[scheduler] memory`. When `memory` is empty, or `0` (all of a node's memory),
+  PregDos does not know the job's limit and leaves the thread count alone.
 
 Each lowering is shown on the run page, with the estimate. For the head phantom with dose and
 LETd scored, on a machine with 6.5 GiB free: "topas_field01.txt runs on 5 threads instead of

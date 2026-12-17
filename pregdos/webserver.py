@@ -1636,6 +1636,8 @@ def run_progress_fragment(study, run_id):
             status=status, etr=etr, progress=progress,
             backend=reporting.execution_field(info) if info else None,
             submitted=info.submitted if info else None,
+            # A queued local run gets its notes only when it starts (#175).
+            run_notes=info.notes if info else [],
         ),
         "results_html": results_html,
     })
@@ -1655,13 +1657,15 @@ def run_detail(study, run_id):
         return redirect(url_for("list_studies"))
     executor.start_next_local_run(studies_root())
 
-    # Dot-files are PregDos's own bookkeeping (the RTDOSE export lock), not results.
-    files = [{"name": p.name, "size": p.stat().st_size} for p in sorted(run_dir.iterdir())
-             if p.is_file() and not p.name.startswith(".")]
     info, status, etr, progress = _live_state(run_dir)
     results_html, warnings = _render_results(run_dir, study, run_id, status)
     for w in warnings:
         flash(f"Could not read scorer output: {w}")
+    # Listed after the results: computing the structure metrics the first time turns TOPAS's
+    # .bin masks into compact .npz ones (#175), and the page should link to what is there now.
+    # Dot-files are PregDos's own bookkeeping (the RTDOSE export lock), not results.
+    files = [{"name": p.name, "size": p.stat().st_size} for p in sorted(run_dir.iterdir())
+             if p.is_file() and not p.name.startswith(".")]
 
     can_rerun = status in (executor.COMPLETED, executor.FAILED, executor.CANCELED)
     can_submit = status == NOT_SUBMITTED and bool(_run_input_files(run_dir))

@@ -88,7 +88,8 @@
 ## it: empty ties a job's memory to its CPU count, and the one-CPU pre-pass is then the first
 ## job to be OOM-killed (#173).
 ## It also decides how many threads a field gets: PregDos lowers a field's thread count, and
-## its --cpus-per-task, until the field's estimated memory fits (#175).  Empty: no fitting.
+## its --cpus-per-task, until the field's estimated memory fits (#175).  Empty, or "0" (all of
+## a node's memory): no fitting.
 # memory = ""
 
 ## sbatch --cpus-per-task.  0 means "as many CPUs as the machine running the web process

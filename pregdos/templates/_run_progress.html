@@ -16,6 +16,12 @@
   {% if submitted %} · <strong>Submitted:</strong> {{ submitted }}{% endif %}
 </p>
 
+{# How the fields were started: fewer threads than asked for, to fit the memory (#175).  Here,
+   not on the page around it: a queued local run gets its notes only once it starts. #}
+{% for note in run_notes %}
+  <p class="hint">{{ note }}</p>
+{% endfor %}
+
 {% if progress %}
   {% if etr %}
     <p class="hint" style="margin-top: 12px;">Estimated time remaining: <strong>{{ etr }}</strong></p>

@@ -49,7 +49,7 @@ s:Sc/Off/Component2 = "not a scorer parameter that matters"
 
 
 def test_each_scorer_gets_its_grid_and_its_bytes_per_bin():
-    found = {s.name: (s.bins, s.bytes_per_bin) for s in field_memory.scorers(FIELD, 1000, 500)}
+    found = {s.name: (s.bins, s.bytes_per_bin) for s in field_memory.scorers(FIELD, (10, 10, 10), (5, 10, 10))}
 
     assert found == {
         "Dose": (500, 8),                 # the RTDOSE grid, sum only
@@ -58,6 +58,49 @@ def test_each_scorer_gets_its_grid_and_its_bytes_per_bin():
         "DoseNeutron_Grid": (6000, 24),   # the box's own binning, with SD
         "Mask": (1000, 8),                # the whole CT
     }
+
+
+def test_an_axis_the_scorer_does_not_bin_keeps_its_component_binning():
+    """TsVScorer takes each axis's bins from the scorer when given, else from the component,
+    axis by axis: XBins = 1 alone leaves Y and Z as they are."""
+    text = """\
+s:Sc/Profile/Quantity       = "DoseToWater"
+s:Sc/Profile/Component      = "Patient"
+i:Sc/Profile/XBins          = 1
+s:Sc/Grid/Quantity          = "DoseToWater"
+s:Sc/Grid/Component         = "Patient/RTDoseGrid"
+i:Sc/Grid/ZBins             = 2
+s:Sc/Box/Quantity           = "DoseToWater"
+s:Sc/Box/Component          = "Box"
+i:Sc/Box/YBins              = 4
+i:Ge/Box/XBins              = 10
+i:Ge/Box/YBins              = 20
+i:Ge/Box/ZBins              = 30
+s:Sc/Tube/Quantity          = "DoseToWater"
+s:Sc/Tube/Component         = "Tube"
+i:Sc/Tube/ZBins             = 5
+s:Ge/Tube/Type              = "TsCylinder"
+i:Ge/Tube/RBins             = 3
+i:Ge/Tube/PhiBins           = 7
+"""
+    found = {s.name: s.bins for s in field_memory.scorers(text, (512, 256, 100), (50, 40, 30))}
+
+    assert found == {"Profile": 256 * 100, "Grid": 50 * 40 * 2, "Box": 10 * 4 * 30, "Tube": 3 * 7 * 5}
+
+
+def test_the_structures_topas_keeps_membership_of():
+    """Filters -- active or not, TOPAS reads them all --, material overrides and colours."""
+    text = """\
+sv:Sc/Dose_CTV/OnlyIncludeIfInRTStructure      = 1 "CTV"
+sv:Sc/Dose_Body/OnlyIncludeIfInRTStructure     = 2 "Body" "CTV"   # CTV again
+b:Sc/Dose_Body/Active                          = "False"
+sv:Sc/Outside/OnlyIncludeIfNotInRTStructure    = 1 "Fetus"
+sv:Ge/Patient/MaterialByRTStructNames          = 2 "Hip implant" "Body"
+sv:Ge/Patient/MaterialByRTStructMaterials      = 2 "Steel" "G4_WATER"
+sv:Ge/Patient/ColorByRTStructNames             = 1 "Bladder"
+# sv:Sc/Old/OnlyIncludeIfInRTStructure         = 1 "Commented"
+"""
+    assert field_memory.structure_names(text) == {"CTV", "Body", "Fetus", "Hip implant", "Bladder"}
 
 
 def test_threads_are_lowered_to_the_most_that_fit_and_never_below_one():
@@ -75,6 +118,9 @@ def test_the_fixed_part_grows_with_the_ct_and_its_materials():
     small = field_memory.fixed_bytes(46_000_000, 2)
     assert field_memory.fixed_bytes(172_000_000, 2) > small
     assert field_memory.fixed_bytes(46_000_000, 2800) - small == 2798 * field_memory.BYTES_PER_MATERIAL
+    # A bit a voxel for each structure TOPAS keeps membership of: 100 of them on a 172 M-voxel CT.
+    assert field_memory.fixed_bytes(172_000_000, 2, 100) - field_memory.fixed_bytes(172_000_000, 2) \
+        == 100 * 172_000_000 // 8
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -85,6 +131,7 @@ def test_the_fixed_part_grows_with_the_ct_and_its_materials():
     ("64gb", 64 * GIB),
     ("", None),
     ("lots", None),
+    ("0", None),                          # all of a node's memory: unknown here
 ])
 def test_slurm_memory_is_read_as_sbatch_reads_it(value, expected):
     assert field_memory.parse_slurm_memory(value) == expected

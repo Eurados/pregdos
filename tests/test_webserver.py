@@ -3674,3 +3674,35 @@ def test_the_run_page_says_where_the_run_executed_as_the_reports_do(client, tmp_
 
     for html in (page, fragment):
         assert f"<strong>Backend:</strong> {shown}\n" in html
+
+
+def test_the_progress_fragment_carries_the_notes_of_a_run_started_since_the_page_loaded(client, tmp_path):
+    """A queued local run gets its notes when it starts: the polled block has to show them (#175)."""
+    run_id, run_dir = _completed_run(tmp_path)
+    meta = json.loads((run_dir / "run.json").read_text())
+    meta["notes"] = ["topas_field01.txt runs on 3 threads instead of 12, to fit the memory"]
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    html = client.get(f"/studies/alpha/{run_id}/progress").get_json()["html"]
+
+    assert "runs on 3 threads instead of 12, to fit the memory" in html
+
+
+def test_run_detail_lists_the_files_as_they_are_after_the_metrics(client, tmp_path, monkeypatch):
+    """Computing the metrics the first time replaces TOPAS's .bin masks with .npz ones (#175):
+    the page links to the files that exist once it has, not to the ones it deleted."""
+    run_id, run_dir = _completed_run(tmp_path)
+    (run_dir / "structure_mask_CTV.bin").write_bytes(b"\0" * 8)
+    render = webserver._render_results
+
+    def compacting(run_dir, *args):
+        (run_dir / "structure_mask_CTV.bin").unlink()
+        (run_dir / "structure_mask_CTV.npz").write_bytes(b"npz")
+        return render(run_dir, *args)
+
+    monkeypatch.setattr(webserver, "_render_results", compacting)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "structure_mask_CTV.npz" in body
+    assert "structure_mask_CTV.bin" not in body
