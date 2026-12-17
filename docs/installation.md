@@ -607,11 +607,21 @@ module load topas/4.3.0
   On a single-node cluster, note that it also decides how many fields run at once: with
   `OverSubscribe=NO`, half the cores per task means two fields in parallel and a machine that
   stays responsive for the web process, which is not itself under SLURM's control.
-- **Check what the node reports before setting `memory`.** A SLURM whose `RealMemory` was
-  never configured advertises 1 MB (`scontrol show partition` shows `TRES=...,mem=1M`), and
-  then *any* `--mem` is rejected at submit as "Requested node configuration is not available"
-  — on a host with 128 GB free. Leave `memory` empty there; `DefMemPerNode=UNLIMITED` means
-  nothing is enforced anyway, so nothing is lost.
+- **Make SLURM report the node's memory correctly.** TOPAS memory grows with the CT, the
+  scored grids and the thread count, and a large study can need tens of GB. PregDos can only
+  size a job to the node if SLURM knows what the node has. Check with
+  `scontrol show node <name> | grep -E 'RealMemory|CfgTRES'`: `RealMemory` should be close to
+  the installed RAM. A SLURM whose `RealMemory` was never set advertises 1 MB
+  (`TRES=...,mem=1M`), and then *any* `--mem` is rejected at submit as "Requested node
+  configuration is not available", even on a host with 128 GB free. To fix it, run
+  `slurmd -C` on the node, copy the `RealMemory=` value it prints into that node's `NodeName=`
+  line in `slurm.conf` (leave a few GB for the OS and the web process), and run
+  `scontrol reconfigure`. Until then, leave `memory` empty: with `DefMemPerNode=UNLIMITED`
+  nothing is enforced anyway.
+- **On `SelectTypeParameters=CR_CPU_Memory` clusters, an empty `memory` ties a job's memory to
+  its CPU count** (`DefMemPerCPU` × CPUs). The structure-mask pre-pass asks for one CPU, so it
+  gets one CPU's worth of memory and is the first job to be OOM-killed (#173). On such a
+  cluster, set `memory` to what a field needs. It applies to every job, the pre-pass included.
 - **`submit_as_user = ""`** stops PregDos dropping privileges to a `slurm` account. The default
   `"auto"` is for the shipped container, which runs as root; a site install submits as its own
   service account.
