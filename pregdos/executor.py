@@ -46,7 +46,7 @@ from pathlib import Path, PureWindowsPath
 from textwrap import dedent
 from typing import List, Optional
 
-from . import config, portable, provenance, results, structure_metrics, topas_include
+from . import config, field_memory, portable, provenance, results, structure_metrics, topas_include
 from .textio import read_text_exact, read_text_lenient, write_text_exact
 
 # Backend identifiers, also written into run.json.
@@ -197,6 +197,85 @@ def set_thread_count(path: str | os.PathLike, threads: int) -> None:
         write_text_exact(path, replacement)
 
 
+#: Kept free on the web host while a local field runs: the web process, and the structure
+#: metrics it computes when the run page is opened (about 1 GiB for a 172 M-voxel CT).
+LOCAL_MEMORY_RESERVE = 2 * field_memory.GIB
+
+
+def _pin_threads(run_dir: Path, topas_files: List[str], budget: Optional[int],
+                 budget_is: str) -> tuple[dict[str, int], List[str], List[str]]:
+    """Pin each input's thread count; ``(threads, notes, errors)``.
+
+    A field gets :func:`_cpus_per_task` threads, or fewer when its estimated memory
+    (:mod:`pregdos.field_memory`) would not fit ``budget`` bytes.  Each lowering is a note for
+    the user, saying what was estimated and what ``budget_is``.  No budget, or an estimate that
+    cannot be made, leaves the CPU count: the estimate only ever helps a run, never stops one.
+    """
+    threads: dict[str, int] = {}
+    notes: List[str] = []
+    errors: List[str] = []
+    ct_cache: dict = {}
+    for topas_file in topas_files:
+        wanted = chosen = _cpus_per_task(topas_file)
+        if budget is not None and Path(topas_file).name != structure_metrics.MASK_PREPASS_FILE:
+            try:
+                memory = _field_memory(run_dir, topas_file, ct_cache)
+            except Exception as exc:  # an estimate, never a reason to fail a submission
+                notes.append(f"{topas_file}: its memory could not be estimated ({exc}), so it "
+                             f"runs on {wanted} threads.")
+            else:
+                chosen = memory.threads_within(budget, wanted)
+                if memory.at(chosen) > budget:
+                    notes.append(f"{topas_file} may run out of memory: it needs about "
+                                 f"{_gib(memory.at(chosen))} even on {chosen} thread(s), and "
+                                 f"{_gib(budget)} {budget_is}.")
+                elif chosen < wanted:
+                    notes.append(f"{topas_file} runs on {chosen} threads instead of {wanted}, to fit "
+                                 f"the memory: it needs about {_gib(memory.at(wanted))} on {wanted} and "
+                                 f"{_gib(memory.at(chosen))} on {chosen}, and {_gib(budget)} {budget_is}.")
+        try:
+            set_thread_count(run_dir / topas_file, chosen)
+            set_history_interval(run_dir / topas_file, chosen)
+        except OSError as exc:
+            errors.append(f"could not set the thread count in {topas_file}: {exc}")
+        threads[topas_file] = chosen
+    return threads, notes, errors
+
+
+def _gib(n: int) -> str:
+    return f"{n / field_memory.GIB:.1f} GiB"
+
+
+def _field_memory(run_dir: Path, topas_file: str, ct_cache: dict) -> field_memory.FieldMemory:
+    """Estimate one field's memory from its input, its CT and its RTDOSE grid.
+
+    The CT is read once per run (``ct_cache``): every field shares it and its table.
+    """
+    text = read_text_lenient(run_dir / topas_file)
+    value = structure_metrics.parameter_value
+    dicom_dir = structure_metrics._resolve_topas_path(run_dir, value(text, "Ge/Patient/DicomDirectory"))
+    pasted = topas_include.material_table(text)
+    if pasted is None:
+        include = value(text, "includeFile")
+        if not include:
+            raise ValueError("no CT-number-to-material table")
+        table_source = structure_metrics._resolve_topas_path(run_dir, include)
+    else:
+        table_source = pasted
+    table = structure_metrics._schneider_table(table_source)
+    low, high = int(table.sections[0]), int(table.sections[-1])
+    key = (str(dicom_dir), low, high)
+    if key not in ct_cache:
+        series = structure_metrics._ct_series(dicom_dir)
+        ct_cache[key] = (math.prod(series.shape), field_memory.ct_materials(series, low, high))
+    voxels, materials = ct_cache[key]
+    dose_grid = value(text, "Ge/Patient/CloneRTDoseGridFrom")
+    dose_bins = field_memory.dose_grid_bins(structure_metrics._resolve_topas_path(run_dir, dose_grid)) \
+        if dose_grid else 0
+    scorer_bytes = sum(s.bytes for s in field_memory.scorers(text, voxels, dose_bins))
+    return field_memory.FieldMemory(fixed=field_memory.fixed_bytes(voxels, materials), scorers=scorer_bytes)
+
+
 def field_command(topas_file: str) -> str:
     """Shell command running one field and recording its exit code next to its log.
 
@@ -301,6 +380,9 @@ class RunInfo:
     partition: Optional[str] = None
     """The SLURM partition the fields went to, ``""`` for SLURM's default (#146).  None on the
     local backend, and for a run submitted before this was recorded."""
+    notes: List[str] = field(default_factory=list)
+    """What the user should know about how the fields were started: fewer threads than asked
+    for, to fit the memory (#175).  Shown on the run page."""
 
 
 def _write_run_metadata(run_dir: Path, info: RunInfo) -> None:
@@ -326,6 +408,7 @@ def _write_run_metadata(run_dir: Path, info: RunInfo) -> None:
         "material_table_sha256": info.material_table_sha256,
         "conversion": info.conversion.to_json() if info.conversion else None,
         "partition": info.partition,
+        "notes": info.notes,
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(run_dir), prefix=RUN_METADATA + ".", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -388,6 +471,7 @@ def read_run_metadata(run_dir: str | os.PathLike) -> Optional[RunInfo]:
         material_table_sha256=material_table_sha256 if isinstance(material_table_sha256, str) else "",
         conversion=provenance.ConversionRecord.from_json(raw.get("conversion")),
         partition=partition if isinstance(partition := raw.get("partition"), str) else None,
+        notes=[n for n in notes if isinstance(n, str)] if isinstance(notes := raw.get("notes"), list) else [],
     )
 
 
@@ -450,7 +534,8 @@ def _effective_partition(partition: Optional[str]) -> str:
     return (config.load().scheduler.partition if partition is None else partition).strip()
 
 
-def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None) -> List[str]:
+def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None,
+                 cpus: Optional[int] = None) -> List[str]:
     """Build the sbatch invocation for one field.
 
     Every ``[scheduler]`` string is optional: an unset partition, account, QoS, time limit or
@@ -459,14 +544,15 @@ def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None
     ``runuser`` prefix) must come first, and ``--wrap`` must come last.
 
     ``partition`` is the one chosen at submission (#146), ``""`` for SLURM's default; None
-    leaves it to ``[scheduler] partition``.
+    leaves it to ``[scheduler] partition``.  ``cpus`` is the thread count the field was pinned
+    to, when memory lowered it (#175); None asks for :func:`_cpus_per_task`.
     """
     sched = config.load().scheduler
     argv: List[str] = []
     argv += [
         "sbatch",
         "--export=ALL",
-        f"--cpus-per-task={_cpus_per_task(topas_file)}",
+        f"--cpus-per-task={cpus or _cpus_per_task(topas_file)}",
         f"--chdir={run_dir}",
         f"--output={run_dir}/slurm-%j.out",
         f"--job-name={_job_name(run_dir, topas_file)}",
@@ -484,11 +570,13 @@ def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None
     return as_submit_user(argv)
 
 
-def _submit_slurm(run_dir: Path, topas_files: List[str], info: RunInfo, partition: Optional[str] = None) -> None:
+def _submit_slurm(run_dir: Path, topas_files: List[str], info: RunInfo, partition: Optional[str] = None,
+                  threads: Optional[dict[str, int]] = None) -> None:
     """One sbatch per field; the scheduler decides how many run concurrently."""
     info.partition = _effective_partition(partition)
     for topas_file in topas_files:
-        result = subprocess.run(_sbatch_argv(run_dir, topas_file, partition), capture_output=True, text=True)
+        argv = _sbatch_argv(run_dir, topas_file, partition, (threads or {}).get(topas_file))
+        result = subprocess.run(argv, capture_output=True, text=True)
         if result.returncode == 0:
             info.fields.append(FieldJob(topas_file, result.stdout.strip().split()[-1]))
         else:
@@ -543,6 +631,14 @@ def _launch_local_worker(run_dir: Path, studies_root: Path, info: RunInfo) -> No
     prevent the remaining ones from running -- and each still writes its own log and
     exit-code sentinel, so per-field status is unaffected by the sharing of one shell.
     """
+    # Fitted now, not at submission: a queued run starts when the one before it has finished,
+    # and only then is it known what the machine has free (#175).
+    budget = field_memory.available_memory()
+    if budget is not None:
+        budget = max(0, budget - LOCAL_MEMORY_RESERVE)
+    _, info.notes, errors = _pin_threads(run_dir, [f.topas_file for f in info.fields], budget,
+                                         "is free on this machine")
+    info.notes += errors
     script = "; ".join(field_command(f.topas_file) for f in info.fields)
     script = f"{script}; {_scheduler_argv(studies_root)}"
     # Once for the whole chained script, not once per field -- see _with_prologue.
@@ -648,6 +744,7 @@ def _submit_local(run_dir: Path, topas_files: List[str], info: RunInfo) -> None:
     refreshed = read_run_metadata(run_dir)
     if refreshed is not None:
         info.fields = refreshed.fields
+        info.notes = refreshed.notes      # from the launch, if it started now (#175)
 
 
 def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str, str]:
@@ -703,17 +800,16 @@ def submit_run(run_dir: str | os.PathLike, topas_files: List[str], partition: Op
 
     # Do this here rather than at conversion time: the thread count has to match the CPUs
     # this run is about to be given, and `cpus_per_task` can change between converting a
-    # study and submitting it.
-    for topas_file in topas_files:
-        try:
-            threads = _cpus_per_task(topas_file)
-            set_thread_count(run_dir / topas_file, threads)
-            set_history_interval(run_dir / topas_file, threads)
-        except OSError as exc:
-            info.errors.append(f"could not set the thread count in {topas_file}: {exc}")
+    # study and submitting it.  On SLURM it is also lowered to fit `[scheduler] memory` (#175);
+    # a local run is fitted to the machine when it starts, see _launch_local_worker.
+    budget = field_memory.parse_slurm_memory(config.load().scheduler.memory) if backend == SLURM else None
+    threads, notes, errors = _pin_threads(run_dir, topas_files, budget, "is the job's memory limit "
+                                          "([scheduler] memory)")
+    info.notes += notes
+    info.errors += errors
 
     if backend == SLURM:
-        _submit_slurm(run_dir, topas_files, info, partition)
+        _submit_slurm(run_dir, topas_files, info, partition, threads)
     else:
         _submit_local(run_dir, topas_files, info)
 

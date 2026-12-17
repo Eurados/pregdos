@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pregdos import executor, portable, structure_metrics
+from pregdos import executor, field_memory, portable, structure_metrics
 
 
 @pytest.fixture
@@ -23,6 +23,8 @@ def run_dir(tmp_path):
 def _clear_env(monkeypatch):
     monkeypatch.delenv("PREGDOS_EXECUTOR", raising=False)
     monkeypatch.delenv("TOPAS_BIN", raising=False)
+    # What this machine has free must not decide a test's thread counts (#175).
+    monkeypatch.setattr(executor.field_memory, "available_memory", lambda: None)
 
 
 # --- backend selection ---
@@ -1108,3 +1110,94 @@ def test_a_prepass_whose_log_cannot_be_opened_is_not_recorded_as_done(tmp_path, 
                    cwd=tmp_path, check=True, capture_output=True)
 
     assert (tmp_path / "structure_mask_prepass.exit_code").read_text().strip() == "1"
+
+
+# ---------------------------------------------------------------------------
+# Fewer threads to fit the memory (#81, #175)
+# ---------------------------------------------------------------------------
+
+#: 4 GiB shared, 1 GiB a scorer copy: at() is about 1.1 * (4 + (t + 1)) GiB.
+_MEMORY = field_memory.FieldMemory(fixed=4 * field_memory.GIB, scorers=field_memory.GIB)
+
+
+def test_slurm_fields_get_the_threads_and_cpus_that_fit_the_job_memory(run_dir, monkeypatch, mocker, write_config):
+    (run_dir / "topas_field01.txt").write_text(DICOMEXPORT_SETUP)
+    monkeypatch.setattr(executor, "_field_memory", lambda *_: _MEMORY)
+    budget = _MEMORY.at(6)
+
+    argv = _sbatch_argv_with(f'[scheduler]\ncpus_per_task = 16\nmemory = "{-(-budget // field_memory.MIB)}M"\n',
+                             run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=6" in argv
+    assert "NumberOfThreads                     = 6\n" in (run_dir / "topas_field01.txt").read_text()
+    info = executor.read_run_metadata(run_dir)
+    assert len(info.notes) == 1
+    assert "6 threads instead of 16" in info.notes[0] and "[scheduler] memory" in info.notes[0]
+
+
+def test_without_a_job_memory_slurm_threads_are_not_estimated(run_dir, monkeypatch, mocker, write_config):
+    """A site whose nodes report no memory must not send --mem (#173), and nothing else is known."""
+    estimate = mocker.patch.object(executor, "_field_memory")
+
+    argv = _sbatch_argv_with("[scheduler]\ncpus_per_task = 16\n", run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=16" in argv and not any(a.startswith("--mem") for a in argv)
+    estimate.assert_not_called()
+
+
+def test_a_field_that_fits_nowhere_runs_on_one_thread_with_a_warning(run_dir, monkeypatch, mocker, write_config):
+    monkeypatch.setattr(executor, "_field_memory", lambda *_: _MEMORY)
+
+    argv = _sbatch_argv_with('[scheduler]\ncpus_per_task = 16\nmemory = "2G"\n',
+                             run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=1" in argv
+    assert "may run out of memory" in executor.read_run_metadata(run_dir).notes[0]
+
+
+def test_an_estimate_that_fails_never_stops_a_submission(run_dir, monkeypatch, mocker, write_config):
+    def broken(*_):
+        raise ValueError("no CT-number-to-material table")
+    monkeypatch.setattr(executor, "_field_memory", broken)
+
+    argv = _sbatch_argv_with('[scheduler]\ncpus_per_task = 16\nmemory = "8G"\n',
+                             run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=16" in argv
+    assert "could not be estimated (no CT-number-to-material table)" in executor.read_run_metadata(run_dir).notes[0]
+
+
+def test_the_prepass_is_never_estimated(run_dir, monkeypatch, mocker, write_config):
+    (run_dir / "structure_mask_prepass.txt").write_text(DICOMEXPORT_SETUP)
+    estimate = mocker.patch.object(executor, "_field_memory")
+
+    _sbatch_argv_with('[scheduler]\nmemory = "8G"\n', run_dir, monkeypatch, mocker, write_config,
+                      topas_file="structure_mask_prepass.txt")
+
+    estimate.assert_not_called()
+
+
+def test_a_local_run_is_fitted_to_the_free_memory_when_it_starts(run_dir, monkeypatch, mocker, write_config):
+    """Not at submission: a queued run starts after the one before it, and only then is it
+    known what is free."""
+    write_config("[scheduler]\ncpus_per_task = 12\n")
+    monkeypatch.setenv("PREGDOS_EXECUTOR", "local")
+    (run_dir / "topas_field01.txt").write_text(DICOMEXPORT_SETUP)
+    monkeypatch.setattr(executor, "_field_memory", lambda *_: _MEMORY)
+    monkeypatch.setattr(executor.field_memory, "available_memory",
+                        lambda: _MEMORY.at(3) + executor.LOCAL_MEMORY_RESERVE)
+    mocker.patch("pregdos.executor.subprocess.Popen", return_value=mocker.Mock(pid=4242))
+
+    executor.submit_run(run_dir, ["topas_field01.txt"])
+
+    assert "NumberOfThreads                     = 3\n" in (run_dir / "topas_field01.txt").read_text()
+    notes = executor.read_run_metadata(run_dir).notes
+    assert len(notes) == 1 and "3 threads instead of 12" in notes[0] and "free on this machine" in notes[0]
+
+
+def test_run_metadata_keeps_the_notes(tmp_path):
+    info = executor.RunInfo(backend=executor.LOCAL, submitted="now",
+                            fields=[executor.FieldJob("topas_field01.txt", "1")], notes=["fewer threads"])
+    executor._write_run_metadata(tmp_path, info)
+
+    assert executor.read_run_metadata(tmp_path).notes == ["fewer threads"]

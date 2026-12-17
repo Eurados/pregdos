@@ -1678,6 +1678,7 @@ def run_detail(study, run_id):
         files=files,
         backend=reporting.execution_field(info) if info else None,
         submitted=info.submitted if info else None,
+        run_notes=info.notes if info else [],
         can_cancel=status in (executor.RUNNING, executor.QUEUED),
         can_rerun=can_rerun,
         can_submit=can_submit,
@@ -1869,6 +1870,8 @@ def _submit_topas_files(study_name: str, run_id: str, run_dir: Path, out_files: 
             )
         else:
             flash(f"Queued {len(info.fields)} field(s) for local FIFO execution.")
+    for note in info.notes:
+        flash(note)
     for e in info.errors:
         flash(f"Error: {e}")
     return redirect(url_for("list_jobs"))
