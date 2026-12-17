@@ -2297,6 +2297,36 @@ def test_full_run_archive_zips_every_file(client, tmp_path):
         assert zf.read(f"{run_id}/sub/nested.txt") == b"deep"
 
 
+def test_archive_keeps_each_mask_complete_during_compaction(client, tmp_path):
+    """Compact both masks after the ZIP has started sending the first raw one."""
+    run_id, run = _completed_run(tmp_path)
+    (run / structure_metrics.PREPASS_FILE).write_text("# shared\n")
+    for name in ("A", "B"):
+        (run / f"structure_mask_{name}.bin").write_bytes(b"\0" * 32)
+        (run / f"structure_mask_{name}.binheader").write_bytes(b"header")
+    (run / "structure_mask_B.tmp.npz").write_bytes(b"unfinished")
+    (run / "structure_metrics.json.tmp").write_bytes(b"unfinished")
+
+    resp = client.get(f"/studies/alpha/{run_id}/archive", buffered=False)
+    blocks = []
+    compacted = False
+    for block in resp.response:
+        blocks.append(block)
+        if not compacted and b"structure_mask_A.bin" in block:
+            with structure_metrics.metrics_lock(run):
+                for name in ("A", "B"):
+                    structure_metrics._read_mask(run, name, (1, 2, 2))
+            compacted = True
+
+    assert compacted
+    with zipfile.ZipFile(io.BytesIO(b"".join(blocks))) as zf:
+        assert zf.testzip() is None
+        assert zf.read(f"{run_id}/structure_mask_A.bin") == b"\0" * 32
+        assert zf.read(f"{run_id}/structure_mask_A.binheader") == b"header"
+        assert zf.read(f"{run_id}/structure_mask_B.npz") == (run / "structure_mask_B.npz").read_bytes()
+        assert all(".tmp" not in name and "structure_mask_B.bin" not in name for name in zf.namelist())
+
+
 def test_full_run_archive_missing_run_redirects(client, tmp_path):
     resp = client.get("/studies/alpha/nope/archive", follow_redirects=False)
     assert resp.status_code == 302

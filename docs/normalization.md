@@ -137,13 +137,18 @@ The masses therefore take the table from a field input, not from the pre-pass
 
 ### Reading the mask
 
-TOPAS writes one little-endian `float64` per CT voxel, `structure_mask_<structure>.bin`, so
-membership is a sign test: `>= 0` is inside. A file whose bin count differs from the CT's
-voxel count raises rather than being scored around: a mask that does not match the CT means
-the two disagree about the grid, which is precisely the failure the invariant below warns
-about.
+PregDos selects CT slices by the DICOM `Modality` header, including files with uppercase
+extensions or no extension. The memory estimate and the metrics use the same slice list.
 
-That file holds one bit of information in 64, 1.4 GB for a 512×512×658 CT. The first time
+TOPAS writes one little-endian `float64` per CT voxel to `structure_mask_<structure>.bin`.
+A value of `>= 0` means the voxel is inside the structure. PregDos checks the bin count
+against the CT voxel count and verifies that it read every bin before replacing the file.
+If any expected mask is missing, empty or incomplete, PregDos withholds the structure
+metrics and reports the problem. This includes masks for material overrides, since losing
+one could hide an overlap warning. A complete set of cached metrics can still be used
+after the masks have been archived.
+
+The raw mask holds one bit of information in 64, 1.4 GB for a 512×512×658 CT. The first time
 `compute_metrics()` reads it, it reads it in chunks, writes the membership bit-packed to
 `structure_mask_<structure>.npz`, and then deletes the `.bin` and its `.binheader`. The
 `.npz` holds `bits`, which is `np.packbits` of the C-ordered (slice, row, column) mask, and
@@ -159,7 +164,9 @@ The compact file is written under a temporary name and renamed into place before
 is deleted, so a computation stopped at any point leaves one of the two to read. The masks
 are **not** deleted after `structure_metrics.json` is written. They cost only disk, and the
 run directory is reaped on the retention schedule. Keeping them means an incomplete metrics
-computation can be retried instead of becoming permanent.
+computation can be retried instead of becoming permanent. During compaction, **Download All**
+can include some masks as raw files with their headers and others as compact files. Each
+mask is included once.
 
 `compute_metrics()` runs in the web request that first needs the metrics, so it keeps its own
 memory down as well. It converts the CT to densities one slice at a time and keeps only the

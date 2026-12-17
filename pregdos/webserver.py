@@ -19,7 +19,9 @@ import re
 import pydicom
 
 import argparse
+from contextlib import ExitStack, nullcontext
 import datetime
+from functools import partial
 import logging
 import time
 import zipfile
@@ -2117,6 +2119,37 @@ class _ZipStream:
         return chunk
 
 
+def _archive_members(files: list[Path]):
+    """Yield each archive path and its byte stream, keeping each mask complete.
+
+    The first results request can compact a mask after we list the run. Open the
+    raw file and its header together before emitting either ZIP entry. On Linux
+    both handles remain readable after unlink. If compaction won the race, its
+    atomic rename guarantees that the compact file is already available.
+    """
+    listed = set(files)
+    for path in files:
+        if not path.name.startswith("structure_mask_") or path.suffix not in (".bin", ".binheader"):
+            yield path, _served_bytes(path)
+            continue
+
+        compact = path.with_suffix(".npz")
+        if compact in listed or (path.suffix == ".binheader" and path.with_suffix(".bin") in listed):
+            continue
+        header = path.with_suffix(".binheader")
+        pair = [path, header] if header != path and header in listed else [path]
+        with ExitStack() as stack:
+            try:
+                opened = [(p, stack.enter_context(p.open("rb"))) for p in pair]
+            except FileNotFoundError:
+                if not compact.is_file():
+                    raise
+                yield compact, _served_bytes(compact)
+            else:
+                for member, source in opened:
+                    yield member, iter(partial(source.read, 1 << 20), b"")
+
+
 @app.route("/studies/<study>/<run_id>/archive")
 def download_full_run(study, run_id):
     """Stream the entire run directory as a ZIP, for archival before the run is reaped.
@@ -2131,7 +2164,13 @@ def download_full_run(study, run_id):
         flash("Run directory not found.")
         return redirect(url_for("list_studies"))
 
-    files = sorted(p for p in run_dir.rglob("*") if p.is_file())
+    # Take the list between compactions. A slow client must never hold the metrics
+    # lock while the ZIP streams, so resolve each mask again in _archive_members.
+    has_prepass = (run_dir / structure_metrics.PREPASS_FILE).is_file()
+    with structure_metrics.metrics_lock(run_dir) if has_prepass else nullcontext():
+        files = sorted(p for p in run_dir.rglob("*") if p.is_file()
+                       and not (p.name.startswith("structure_mask_") and p.name.endswith(".tmp.npz"))
+                       and p.name != structure_metrics.METRICS_FILE + ".tmp")
     if not files:
         flash("This run has no files to archive yet.")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
@@ -2140,11 +2179,11 @@ def download_full_run(study, run_id):
     def generate():
         stream = _ZipStream()
         with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
-            for path in files:
+            for path, blocks in _archive_members(files):
                 # Nest everything under a `<run_id>/` folder so the archive unpacks tidily.
                 arcname = f"{run_id}/{path.relative_to(run_dir).as_posix()}"
                 with zf.open(arcname, "w") as dest:
-                    for block in _served_bytes(path):
+                    for block in blocks:
                         dest.write(block)
                         if chunk := stream.drain():
                             yield chunk

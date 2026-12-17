@@ -31,6 +31,7 @@ import json
 import math
 import re
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -364,7 +365,11 @@ class CTData:
 def _ct_series(dicom_dir: Path) -> CTSeries:
     """The CT slices of ``dicom_dir``, sorted along the slice normal, from their headers."""
     slices = []
-    for path in sorted(dicom_dir.glob("*.dcm")):
+    # Intake and TOPAS select slices by modality, including .DCM and extensionless
+    # files. Counting only some slices also undersizes the field and pre-pass budgets.
+    for path in sorted(dicom_dir.glob("*")):
+        if not path.is_file():
+            continue
         try:
             ds = pydicom.dcmread(path, stop_before_pixels=True)
         except Exception:
@@ -535,6 +540,7 @@ def compute_metrics(run_dir: str | Path) -> dict:
         raise StructureMetricsError(f"{PREPASS_FILE} not found")
     text = read_text_lenient(prepass)
     structures = _prepass_structures(run_dir)
+    _require_masks(run_dir, structures)
     dicom_dir = _resolve_topas_path(run_dir, parameter_value(text, "Ge/Patient/DicomDirectory"))
     pasted, material_table = _run_material_table(run_dir, text)
     ct = _load_ct(dicom_dir, _schneider_table(material_table))
@@ -569,15 +575,14 @@ def compute_metrics(run_dir: str | Path) -> dict:
     override_masks = []
     claimed = None
     for roi, material in _run_overrides(run_dir):
-        if roi not in masked or (mask := _read_mask(run_dir, masked[roi], densities.shape)) is None:
-            continue
+        if roi not in masked:
+            raise StructureMetricsError(f"no pre-pass mask listed for material override {roi}")
+        mask = _read_mask(run_dir, masked[roi], densities.shape)
         override_masks.append((roi, material, mask if claimed is None else mask & ~claimed))
         claimed = mask.copy() if claimed is None else claimed | mask
 
     for structure, safe in structures:
         mask = _read_mask(run_dir, safe, densities.shape)
-        if mask is None:
-            continue
         voxels = int(np.count_nonzero(mask))
         volume = voxels * ct.voxel_volume_cm3
         # where= sums in place: indexing with the mask would copy the structure's densities.
@@ -607,12 +612,27 @@ def _topas_mask_file(safe: str) -> str:
     return f"structure_mask_{safe}.bin"
 
 
-def _has_mask(run_dir: Path, safe: str) -> bool:
-    return (run_dir / mask_file(safe)).is_file() or (run_dir / _topas_mask_file(safe)).is_file()
+def _require_masks(run_dir: Path, structures: list[tuple[str, str]]) -> None:
+    """Fail before loading the CT if any expected mask is absent or empty."""
+    missing = []
+    for name, safe in structures:
+        # Compaction publishes the .npz before removing the .bin. Check in this
+        # order so a cache check concurrent with compaction sees at least one.
+        for filename in (_topas_mask_file(safe), mask_file(safe)):
+            try:
+                if (run_dir / filename).stat().st_size:
+                    break
+            except FileNotFoundError:
+                continue
+        else:
+            missing.append(f"{name} ({_topas_mask_file(safe)})")
+    if missing:
+        raise StructureMetricsError("missing or empty masks for " + ", ".join(missing)
+                                    + ". Re-run the structure mask pre-pass to restore them.")
 
 
-def _read_mask(run_dir: Path, safe: str, shape: tuple[int, ...]) -> np.ndarray | None:
-    """One structure's mask as booleans, or None when the pre-pass left none.
+def _read_mask(run_dir: Path, safe: str, shape: tuple[int, ...]) -> np.ndarray:
+    """Read one required mask. A missing override would hide its overlap warnings.
 
     The first read compacts TOPAS's file: a structure's membership is one bit a voxel, and
     TOPAS writes it as a ``float64``, 1.4 GB for a 512x512x658 CT.  The compact file is
@@ -627,7 +647,8 @@ def _read_mask(run_dir: Path, safe: str, shape: tuple[int, ...]) -> np.ndarray |
         mask = _mask_from_topas(topas, shape)
         _save_compact_mask(compact, mask)
     else:
-        return None
+        raise StructureMetricsError(f"missing or empty mask {topas.name} and no {compact.name}. "
+                                    "Re-run the structure mask pre-pass.")
     topas.unlink(missing_ok=True)
     topas.with_suffix(".binheader").unlink(missing_ok=True)
     return mask
@@ -646,10 +667,11 @@ def _mask_from_topas(path: Path, shape: tuple[int, ...]) -> np.ndarray:
     mask = np.empty(count, dtype=bool)
     with path.open("rb") as stream:
         for start in range(0, count, _TOPAS_MASK_CHUNK):
-            values = np.fromfile(stream, dtype="<f8", count=min(_TOPAS_MASK_CHUNK, count - start))
-            if values.size == 0:
-                raise StructureMetricsError(f"{path.name} ended early, at bin {start}")
-            np.greater_equal(values, 0, out=mask[start:start + values.size])
+            expected = min(_TOPAS_MASK_CHUNK, count - start)
+            values = np.fromfile(stream, dtype="<f8", count=expected)
+            if values.size != expected:
+                raise StructureMetricsError(f"{path.name} ended early at bin {start + values.size}, expected {count}")
+            np.greater_equal(values, 0, out=mask[start:start + expected])
     return mask.reshape(shape)
 
 
@@ -713,24 +735,26 @@ def load_metrics(run_dir: str | Path) -> dict | None:
 def _usable_cache(run_dir: Path) -> tuple[dict, list[str]] | None:
     """A cached result good enough to serve, or None when it should be recomputed.
 
-    A result missing structures must not be cached for the life of the run: the masks may
-    simply not have been readable when it ran.  Recompute while they are still there; once
-    they are gone, say what is missing rather than pretending.
+    A partial cache may lack an override and its overlap warnings. Rebuild it only
+    with all the masks present. Complete metrics remain usable after archival.
     """
     metrics = load_metrics(run_dir)
     if not metrics:
         return None
     structures = _prepass_structures(run_dir)
     have = metrics.get("structures") or {}
-    missing = [name for name, _ in structures if name not in have]
-    if not missing:
+    if all(name in have for name, _ in structures):
         return metrics, []
-    if not any(_has_mask(run_dir, safe) for _, safe in structures):
-        return metrics, [
-            "structure metrics are missing for " + ", ".join(missing)
-            + "; re-run the structure mask pre-pass to restore them"
-        ]
+    _require_masks(run_dir, structures)
     return None
+
+
+@contextmanager
+def metrics_lock(run_dir: Path) -> Iterator[None]:
+    """Serialize compaction with other computations and the archive's file listing."""
+    # The pre-pass input stays in place. Windows locking requires write access.
+    with (run_dir / PREPASS_FILE).open("r+") as lock, portable.exclusive_lock(lock):
+        yield
 
 
 def ensure_metrics(run_dir: str | Path) -> tuple[dict | None, list[str]]:
@@ -758,13 +782,8 @@ def ensure_metrics(run_dir: str | Path) -> tuple[dict | None, list[str]]:
     # one overwrites the faster one's complete result with a partial one -- built by reading
     # masks the winner had already discarded.  That is exactly how one structure's metrics
     # went missing while the other survived.
-    #
-    # The pre-pass input doubles as the lock file: it is guaranteed to exist by the time we
-    # get here, and locking it adds no stray file to the directory the user browses.
     try:
-        # Opened read-write, not read-only: the Windows lock (msvcrt) needs write access, and
-        # this handle is only ever used as the lock -- the pre-pass contents are read elsewhere.
-        with (run_dir / PREPASS_FILE).open("r+") as lock, portable.exclusive_lock(lock):
+        with metrics_lock(run_dir):
             if cached := _usable_cache(run_dir):   # the winner may have just written it
                 return cached
             return compute_metrics(run_dir), []

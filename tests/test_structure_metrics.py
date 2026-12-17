@@ -320,7 +320,7 @@ def test_ensure_metrics_says_what_is_missing_once_the_masks_are_gone(tmp_path):
 
     metrics, warnings = structure_metrics.ensure_metrics(tmp_path)
 
-    assert metrics == {"structures": {}}
+    assert metrics is None
     assert len(warnings) == 1
     assert "CTV" in warnings[0] and "Ovary" in warnings[0] and "pre-pass" in warnings[0]
 
@@ -363,6 +363,48 @@ def _metrics_run_dir(root, monkeypatch, structures=("A_PTV1", "Ovary160")):
     (root / "structure_mask_prepass.exit_code").write_text("0\n")
     _patch_ct(monkeypatch, root)
     return root
+
+
+@pytest.mark.parametrize("lost", ["CTV", "Implant"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_missing_or_empty_mask_blocks_metrics_until_restored(tmp_path, monkeypatch, lost, empty):
+    run = _metrics_run_dir(tmp_path, monkeypatch, structures=("CTV", "Implant"))
+    (run / "topas_field01.txt").write_text("# CONFIG_DIR: /cfg\n# MATERIAL_OVERRIDE: Implant=Steel\n")
+    path = run / f"structure_mask_{lost}.bin"
+    original = path.read_bytes()
+    if empty:
+        path.write_bytes(b"")
+    else:
+        path.unlink()
+
+    metrics, warnings = structure_metrics.ensure_metrics(run)
+
+    assert metrics is None and path.name in warnings[0]
+    assert not (run / structure_metrics.METRICS_FILE).exists()
+    path.write_bytes(original)
+    metrics, warnings = structure_metrics.ensure_metrics(run)
+    assert metrics is not None and warnings == []
+    assert metrics["structures"]["CTV"]["override_overlaps"][0]["override"] == "Implant"
+
+
+def test_partial_cache_cannot_hide_a_lost_override_mask(tmp_path, monkeypatch):
+    run = _metrics_run_dir(tmp_path, monkeypatch, structures=("CTV", "Implant"))
+    (run / "structure_mask_Implant.bin").unlink()
+    (run / structure_metrics.METRICS_FILE).write_text('{"structures":{"CTV":{"mass_g":1}}}')
+
+    metrics, warnings = structure_metrics.ensure_metrics(run)
+
+    assert metrics is None and "Implant" in warnings[0]
+
+
+def test_complete_cache_survives_archival_of_masks(tmp_path, monkeypatch):
+    run = _metrics_run_dir(tmp_path, monkeypatch)
+    metrics, warnings = structure_metrics.ensure_metrics(run)
+    assert metrics and not warnings
+    for path in run.glob("structure_mask_*.npz"):
+        path.unlink()
+
+    assert structure_metrics.ensure_metrics(run) == (metrics, [])
 
 
 def test_ensure_metrics_serialises_computation(monkeypatch, tmp_path):
@@ -620,6 +662,27 @@ def test_a_topas_mask_is_read_in_chunks_and_kept_as_bits(tmp_path, monkeypatch):
     assert (structure_metrics._read_mask(tmp_path, "CTV", (1, 3, 3)) == expected).all()
 
 
+def test_short_nonempty_read_keeps_the_raw_mask_for_retry(tmp_path, monkeypatch):
+    import numpy as np
+
+    raw = tmp_path / "structure_mask_CTV.bin"
+    raw.write_bytes(np.ones(6, dtype="<f8").tobytes())
+    header = raw.with_suffix(".binheader")
+    header.write_text("header\n")
+    monkeypatch.setattr(structure_metrics, "_TOPAS_MASK_CHUNK", 4)
+    fromfile = np.fromfile
+
+    def short_final_chunk(stream, dtype, count):
+        return fromfile(stream, dtype=dtype, count=1 if count == 2 else count)
+
+    monkeypatch.setattr(np, "fromfile", short_final_chunk)
+    with pytest.raises(structure_metrics.StructureMetricsError, match="ended early at bin 5, expected 6"):
+        structure_metrics._read_mask(tmp_path, "CTV", (1, 2, 3))
+
+    assert raw.exists() and header.exists()
+    assert not raw.with_suffix(".npz").exists()
+
+
 def test_a_compaction_cut_short_still_leaves_a_mask(tmp_path):
     """Stopped after the compact file was in place but before TOPAS's went: the compact one
     is read and the other is tidied away.  A half-written compact file never takes its name."""
@@ -679,7 +742,7 @@ def test_the_ct_is_converted_to_densities_a_slice_at_a_time_in_patient_order(tmp
     table = structure_metrics._schneider_table(
         Path(dicomexport.__file__).parent / "defaults/ct_to_material/HUtoMaterialSchneider.txt")
     stored = {3.0: [[0, 500], [1000, 1500]], 0.0: [[100, 200], [300, 400]], 6.0: [[2000, 0], [0, 2000]]}
-    for name, z in zip(("a.dcm", "b.dcm", "c.dcm"), (6.0, 3.0, 0.0)):
+    for name, z in zip(("a.dcm", "b.DCM", "c"), (6.0, 3.0, 0.0)):
         _write_ct_slice(tmp_path / name, z, np.array(stored[z]), slope=2.0, intercept=-1000.0)
     (tmp_path / "zz_rtstruct.dcm").write_bytes(b"not a CT")
 
