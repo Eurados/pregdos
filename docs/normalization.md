@@ -24,8 +24,8 @@ That is deliberate:
 
 The structure workflow is:
 
-1. **Mask pre-pass.** A cheap TOPAS run writes a per-structure binary mask on the native CT
-   grid (`SetBinToMinusOneIfNotInRTStructure`).
+1. **Mask pre-pass.** A cheap TOPAS run per structure writes its binary mask on the native
+   CT grid (`SetBinToMinusOneIfNotInRTStructure`).
 2. **Metrics.** From that mask plus the CT Hounsfield units and the Schneider HU-to-density
    table already embedded in the TOPAS input, PregDos computes each structure's volume and
    mass.
@@ -46,8 +46,28 @@ against the hotter single-point centroid.
 
 ## How the mask pre-pass works
 
-Written by `write_prepass_input()` in `pregdos/structure_metrics.py`, run as
-`structure_mask_prepass.txt` before the fields, and read back by `compute_metrics()`.
+Written by `write_prepass_input()` in `pregdos/structure_metrics.py`, run before the fields,
+and read back by `compute_metrics()`.
+
+### One TOPAS run per structure
+
+`structure_mask_prepass.txt` holds what every structure's run shares: the geometry, a
+one-material table (below), the dummy source and `Ts/NumberOfThreads = 1`. It is not run on
+its own. Each `structure_mask_prepass_NN.txt` includes it and adds the mask scorer of one
+structure. The pre-pass job runs only the numbered inputs listed in the shared file, in
+order. A missing or empty input fails the job. When PregDos reads the metrics, it checks
+that each listed input still contains the expected structure's scorer. Older runs (#175)
+with mask scorers in the shared file itself still run as a single input.
+
+The job writes one log, `structure_mask_prepass.log`, where each run's output follows a
+`=== PregDos pre-pass: <file> ===` line. The first TOPAS failure ends the job and sets its
+exit code.
+
+The reason is memory. A mask scorer covers the whole CT, and TOPAS holds its sum array twice:
+the master and the worker thread each keep one, even with one thread. So a mask costs
+**16 bytes a CT voxel** while TOPAS runs, 2.6 GiB for a 512×512×658 CT. With every structure
+in one run, 35 structures needed about 90 GiB. With one run per structure, the peak is that of
+one structure, however many are selected.
 
 ### The scorer
 
@@ -87,8 +107,23 @@ d:Ge/PregDosMaskSourcePosition/TransZ         = -900 mm
 ```
 
 The RTSTRUCT rasterization happens when TOPAS builds the geometry, not during transport. The
-single gamma exists only to make TOPAS reach the point where it writes scorer output. Almost
-all of the pre-pass wall time is loading the CT.
+single gamma exists only to make TOPAS reach the point where it writes scorer output.
+
+### One material: vacuum
+
+The pre-pass does not use the run's CT-number-to-material table. It uses a Schneider table
+with a single HU value, hydrogen at 1e-25 g/cm³, which is the composition and density of
+`G4_Galactic`. TOPAS clamps every HU value outside a table to its ends, so the whole CT becomes
+one material. Structure membership is geometry, the RTSTRUCT contours against the CT voxels,
+and does not depend on materials: the masks are identical voxel for voxel to those made with
+the run's own table. What the table did cost is one material per distinct HU value, 2809 on a
+head CT, each with its physics tables. On a 46 M-voxel head CT that was 3.7 GiB and about
+50 s per run before any mask was written; with vacuum it is 0.7 GiB and a few seconds. What
+remains is reading the CT and rasterising the structure, which for a large structure such as
+the body outline takes about 20 s.
+
+The masses therefore take the table from a field input, not from the pre-pass
+(`_run_material_table`).
 
 ### Reading the mask
 
@@ -112,13 +147,14 @@ metrics computation can be retried instead of becoming permanent.
 `write_prepass_input()` does not synthesize a geometry. It copies the relevant parameters
 verbatim out of one of the run's own generated field inputs:
 
-`includeFile`, the whole `Ge/Patient/*` block (`DicomDirectory`, `DicomOriginX/Y/Z`,
+the whole `Ge/Patient/*` block (`DicomDirectory`, `DicomOriginX/Y/Z`,
 `DicomModalityTags`, `CloneRTDoseGridFrom`, `TransX/Y/Z`, `RotX/Y/Z`, `Parent`, `Type`,
 `IgnoreInconsistentFrameOfReferenceUID`), `Rt/Plan/IsoCenterX/Y/Z`, and the `Ge/World/*`
 block. The authoritative list is `parameters` at the top of `write_prepass_input()`.
 
-So the pre-pass rasterizes the structure through the same DICOM, the same geometry and the
-same HU-to-material table the production fields use. That is what turns the invariant at the
+So the pre-pass rasterizes the structure through the same DICOM and the same geometry the
+production fields use. Only the materials differ, and they do not enter the rasterization
+(see [One material: vacuum](#one-material-vacuum)). That is what turns the invariant at the
 end of this document from an assumption into something the code enforces: the mask defining
 the denominator and the `OnlyIncludeIfInRTStructure` filter defining the numerator are
 produced by the same voxelization, so they cannot disagree at the boundary voxels.

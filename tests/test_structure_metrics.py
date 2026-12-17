@@ -19,6 +19,12 @@ def test_quoted_or_raw_keeps_windows_separators_and_drops_comments(value, expect
     assert structure_metrics.quoted_or_raw(value) == expected
 
 
+def _prepass_text(run_dir):
+    """The shared pre-pass input and every per-structure part, as one text."""
+    return "\n".join(p.read_text() for p in [run_dir / structure_metrics.PREPASS_FILE,
+                                               *structure_metrics.prepass_parts(run_dir)])
+
+
 def test_write_mask_prepass_reuses_generated_topas_paths(tmp_path):
     topas = tmp_path / "topas_field01.txt"
     topas.write_text(
@@ -39,12 +45,49 @@ def test_write_mask_prepass_reuses_generated_topas_paths(tmp_path):
     name = structure_metrics.write_mask_prepass(topas, ["CTV", "Brain Stem"])
 
     assert name == "structure_mask_prepass.txt"
-    text = (tmp_path / name).read_text()
-    assert "includeFile                          = ../HUtoMaterialSchneider.txt" in text
-    assert 's:Ge/Patient/DicomDirectory          = "../dicom"' in text
-    assert 'b:Sc/PregDosMask_CTV/SetBinToMinusOneIfNotInRTStructure = "True"' in text
-    assert 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"' in text
-    assert 's:Sc/PregDosMask_Brain_Stem/OutputFile = "structure_mask_Brain_Stem"' in text
+    shared = (tmp_path / name).read_text()
+    assert 's:Ge/Patient/DicomDirectory          = "../dicom"' in shared
+    # The field's table stays out: the pre-pass has its vacuum table instead (#175).
+    assert "HUtoMaterialSchneider" not in shared
+    assert "Sc/" not in shared
+    parts = structure_metrics.prepass_parts(tmp_path)
+    assert [p.name for p in parts] == ["structure_mask_prepass_01.txt", "structure_mask_prepass_02.txt"]
+    brain_stem, ctv = (p.read_text() for p in parts)
+    assert "includeFile = structure_mask_prepass.txt" in brain_stem
+    assert 's:Sc/PregDosMask_Brain_Stem/OutputFile = "structure_mask_Brain_Stem"' in brain_stem
+    assert 'b:Sc/PregDosMask_CTV/SetBinToMinusOneIfNotInRTStructure = "True"' in ctv
+    assert 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"' in ctv
+    assert "Brain_Stem" not in ctv
+
+
+def test_each_structure_gets_a_run_of_its_own(tmp_path):
+    """One mask scorer per TOPAS run (#175): a full-CT scorer costs 16 B a voxel while TOPAS
+    runs, and in one run they were all held at once."""
+    topas = tmp_path / "topas_field01.txt"
+    topas.write_text(_GEOMETRY)
+
+    structure_metrics.write_mask_prepass(topas, ["A", "B", "C"])
+
+    for part in structure_metrics.prepass_parts(tmp_path):
+        assert part.read_text().count("/Quantity = ") == 1
+    assert structure_metrics._prepass_structures(tmp_path) == [("A", "A"), ("B", "B"), ("C", "C")]
+
+
+def test_rewriting_the_prepass_drops_parts_no_longer_wanted(tmp_path):
+    """Rewriting the shared list also cleans up the obsolete inputs on disk."""
+    topas = tmp_path / "topas_field01.txt"
+    topas.write_text(_GEOMETRY)
+    structure_metrics.write_mask_prepass(topas, ["A", "B", "C"])
+
+    structure_metrics.write_mask_prepass(topas, ["A"])
+
+    assert [p.name for p in structure_metrics.prepass_parts(tmp_path)] == ["structure_mask_prepass_01.txt"]
+
+
+def test_part_names_sort_in_run_order_past_99(tmp_path):
+    names = [structure_metrics.prepass_part_name(i, 120) for i in (2, 10, 100)]
+    assert names == sorted(names) == [
+        "structure_mask_prepass_002.txt", "structure_mask_prepass_010.txt", "structure_mask_prepass_100.txt"]
 
 
 def _pasted(path: str, content: str) -> str:
@@ -61,10 +104,10 @@ _GEOMETRY = (
 )
 
 
-def test_write_mask_prepass_copies_the_pasted_table_exactly_once(tmp_path):
-    """TOPAS stops on a parameter defined twice in one file.  A line inside the table -- here
-    an includeFile of its own -- must not be copied a second time as a parameter, and the
-    other pasted files (materials, free code) stay out of the mask pass."""
+def test_the_prepass_is_one_vacuum_material_and_nothing_pasted(tmp_path):
+    """Masks are geometry: the run's table (2809 materials on a head CT, 3.7 GB and most of a
+    minute of physics setup) is replaced by one vacuum material (#175).  The other pasted
+    files (materials, free code) stay out of the mask pass too."""
     table = 'includeFile = nested.txt\ns:Ge/Patient/ImagingToMaterialConverter = "Schneider"\n'
     free_code = 's:So/Extra/Type = "Beam"\n'
     topas = tmp_path / "topas_field01.txt"
@@ -72,17 +115,42 @@ def test_write_mask_prepass_copies_the_pasted_table_exactly_once(tmp_path):
         "# generated\n" + _pasted("../table.txt", table) + _pasted("../extra.txt", free_code) + _GEOMETRY
     )
 
-    text = (tmp_path / structure_metrics.write_mask_prepass(topas, ["CTV"])).read_text()
+    structure_metrics.write_mask_prepass(topas, ["CTV"])
+    text = _prepass_text(tmp_path)
 
-    assert text.count("# BEGIN INCLUDE_INLINE: ../table.txt") == 1
-    assert text.count("includeFile = nested.txt") == 1
+    assert "INCLUDE_INLINE" not in text and "nested.txt" not in text
     assert text.count("ImagingToMaterialConverter") == 1
+    assert "uv:Ge/Patient/SchneiderDensityOffset = 1 1e-25" in text
     assert "extra.txt" not in text and "So/Extra" not in text
     assert 's:Ge/Patient/DicomDirectory          = "../dicom"' in text
 
 
+def test_compute_metrics_takes_the_table_from_a_field_not_the_prepass(tmp_path, monkeypatch):
+    """The pre-pass's own table is vacuum; densities must come from the table the run uses."""
+    from pathlib import Path
+
+    import dicomexport
+    import numpy as np
+
+    shipped = Path(dicomexport.__file__).parent / "defaults/ct_to_material/HUtoMaterialSchneider.txt"
+    (tmp_path / "topas_field01.txt").write_text(_pasted("../site.txt", shipped.read_text()) + _GEOMETRY)
+    structure_metrics.write_mask_prepass(tmp_path / "topas_field01.txt", ["CTV"])
+    (tmp_path / "structure_mask_CTV.bin").write_bytes(
+        np.array([-1.0, 0.0, 0.0, 0.0], dtype="<f8").tobytes())
+    hu = np.array([[[-1000.0, 0.0], [40.0, 1000.0]]])
+    monkeypatch.setattr(structure_metrics, "_load_ct", lambda _d: structure_metrics.CTData(
+        hu=hu, voxel_volume_cm3=1.0, dicom_directory=tmp_path))
+
+    payload = structure_metrics.compute_metrics(tmp_path)
+
+    expected = structure_metrics._density_from_hu(hu, shipped)
+    assert payload["structures"]["CTV"]["mass_g"] == pytest.approx(expected.ravel()[1:].sum())
+    assert payload["material_table"] == "../site.txt"
+
+
 def test_compute_metrics_reads_densities_from_the_pasted_table(tmp_path, monkeypatch):
-    """The study's copy of the table is not needed: the pre-pass carries it."""
+    """The study's copy of the table is not needed: a run made before #175 has it pasted
+    into its single pre-pass input, and that still serves when no field input is left."""
     from pathlib import Path
 
     import dicomexport
@@ -395,7 +463,7 @@ def test_overridden_structures_are_masked_alongside_scored_ones(tmp_path):
 
     structure_metrics.write_mask_prepass(topas, ["CTV"], overridden=["Hip implant", "CTV"])
 
-    text = (tmp_path / "structure_mask_prepass.txt").read_text()
+    text = _prepass_text(tmp_path)
     assert 'OnlyIncludeIfInRTStructure = 1 "CTV"' in text
     assert 'OnlyIncludeIfInRTStructure = 1 "Hip implant"' in text
     assert text.count('OnlyIncludeIfInRTStructure = 1 "CTV"') == 1
@@ -406,6 +474,31 @@ def test_overrides_alone_make_no_prepass(tmp_path):
     topas = tmp_path / "topas_field01.txt"
     topas.write_text('s:Ge/Patient/DicomDirectory = "../dicom"\n')
     assert structure_metrics.write_mask_prepass(topas, [], overridden=["Hip implant"]) is None
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "wrong scorer", "truncated"])
+def test_a_lost_override_part_cannot_silently_hide_overlap_warnings(tmp_path, cached, damage):
+    field = tmp_path / "topas_field01.txt"
+    field.write_text("# CONFIG_DIR: /cfg\n# MATERIAL_OVERRIDE: Hip implant=G4_Ti\n" + _GEOMETRY)
+    structure_metrics.write_mask_prepass(field, ["CTV"], overridden=["Hip implant"])
+    (tmp_path / "structure_mask_prepass.exit_code").write_text("0\n")
+    if cached:
+        (tmp_path / structure_metrics.METRICS_FILE).write_text('{"structures": {"CTV": {}}}')
+
+    ctv, implant = structure_metrics.prepass_parts(tmp_path)
+    if damage == "missing":
+        implant.unlink()
+    elif damage == "truncated":
+        implant.write_text(implant.read_text().split("/OutputFile")[0])
+    else:
+        implant.write_text(ctv.read_text())
+
+    metrics, warnings = structure_metrics.ensure_metrics(tmp_path)
+
+    assert metrics is None
+    assert len(warnings) == 1
+    assert implant.name in warnings[0] and "Hip implant" in warnings[0]
 
 
 def test_metrics_record_how_much_of_a_structure_an_override_covers(tmp_path, monkeypatch):
@@ -438,7 +531,7 @@ def test_structures_whose_names_sanitise_alike_get_distinct_masks(tmp_path):
 
     structure_metrics.write_mask_prepass(topas, ["Femoral Head"], overridden=["Femoral-Head"])
 
-    text = (tmp_path / "structure_mask_prepass.txt").read_text()
+    text = _prepass_text(tmp_path)
     assert text.count('s:Sc/PregDosMask_Femoral_Head/Quantity') == 1
     assert text.count('s:Sc/PregDosMask_Femoral_Head_2/Quantity') == 1
     assert dict(structure_metrics._prepass_structures(tmp_path)) == {
@@ -466,21 +559,3 @@ def test_an_override_claims_only_the_voxels_no_earlier_override_decides(tmp_path
         ("Implant", 1), ("Body", 1)]
     assert [(o["override"], o["voxel_count"]) for o in payload["structures"]["Body"]["override_overlaps"]] == [
         ("Implant", 1), ("Body", 3)]
-
-
-def test_the_prepass_keeps_a_pasted_crlf_table_byte_for_byte(tmp_path):
-    """Read with universal newlines, the copy turned CRLF into LF and no longer matched the
-    SHA-256 it carries (#166)."""
-    import hashlib
-
-    from pregdos import topas_include
-    from pregdos.textio import read_text_exact
-    table = "# saved on Windows\r\ns:Ge/Patient/ImagingToMaterialConverter = \"Schneider\"\r\n"
-    topas = tmp_path / "topas_field01.txt"
-    topas.write_bytes(("# generated\n" + _pasted("../table.txt", table) + _GEOMETRY).encode())
-
-    prepass = tmp_path / structure_metrics.write_mask_prepass(topas, ["CTV"])
-
-    copied = topas_include.material_table(read_text_exact(prepass))
-    assert copied is not None and copied.content == table
-    assert hashlib.sha256(copied.content.encode()).hexdigest() == copied.sha256

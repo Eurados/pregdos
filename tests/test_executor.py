@@ -1,12 +1,14 @@
 """Tests for the SLURM / local execution backends (issue #43)."""
 
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
-from pregdos import executor, portable
+from pregdos import executor, portable, structure_metrics
 
 
 @pytest.fixture
@@ -103,8 +105,7 @@ def test_submission_records_what_the_run_was_converted_with(run_dir, monkeypatch
 
 
 def test_the_record_comes_from_a_field_even_when_the_mask_prepass_is_submitted_first(run_dir, monkeypatch, mocker):
-    """The pre-pass has the pasted table but no dicomexport header: reading the record from it
-    left every run that scores a structure without one (#161)."""
+    """Reading the pre-pass instead of a field lost dicomexport's header (#161)."""
     from tests.test_provenance import FIELD
 
     (run_dir / "structure_mask_prepass.txt").write_text("# PregDos RTSTRUCT mask pre-pass\n")
@@ -643,10 +644,19 @@ def test_field_failure_decodes_the_exit_code(tmp_path, code, expected):
 
 
 def test_field_failure_explains_the_two_out_of_memory_deaths(tmp_path):
-    """SIGKILL and SIGSEGV both mean "too big for this machine", which the bare code hides."""
+    """SIGKILL and SIGSEGV can both mean "too big for this machine", which the bare code hides."""
     for code in ("137", "139"):
         (tmp_path / "topas_field01.exit_code").write_text(code + "\n")
         assert "memory" in executor.field_failure(tmp_path, "topas_field01.txt")
+
+
+def test_a_segfault_is_not_asserted_to_be_memory(tmp_path):
+    """A corrupted TOPAS/Geant4 build segfaults too; "out of memory" sent a user looking in the
+    wrong place (#175)."""
+    (tmp_path / "topas_field01.exit_code").write_text("139\n")
+    reason = executor.field_failure(tmp_path, "topas_field01.txt")
+    assert "usually out of memory" not in reason
+    assert "installation" in reason
 
 
 def test_field_failure_is_none_for_success_and_for_an_unfinished_field(tmp_path):
@@ -1009,3 +1019,92 @@ def test_a_run_from_before_the_partition_was_recorded_reads_as_none(tmp_path):
 
     read = executor.read_run_metadata(tmp_path)
     assert read is not None and read.partition is None
+
+
+# --- #175: the mask pre-pass runs one structure per TOPAS run ---------------------------------
+
+_FAKE_TOPAS = """#!/bin/sh
+echo "fake topas $1"
+case "$1" in *_02.txt) exit "${FAIL_CODE:-0}" ;; esac
+exit 0
+"""
+
+
+def _run_prepass(tmp_path, monkeypatch, count, fail_code=0, missing=(), extras=()):
+    fake = tmp_path / "bin" / "topas"
+    fake.parent.mkdir()
+    fake.write_text(_FAKE_TOPAS)
+    fake.chmod(0o755)
+    monkeypatch.setenv("TOPAS_BIN", str(fake))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    if count:
+        field = run_dir / "topas_field01.txt"
+        field.write_text("# field\n")
+        structure_metrics.write_mask_prepass(field, [f"ROI {i}" for i in range(count)])
+        for i in missing:
+            (run_dir / structure_metrics.prepass_part_name(i, count)).unlink()
+    else:
+        (run_dir / "structure_mask_prepass.txt").write_text(
+            'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"\n')
+    for extra in extras:
+        (run_dir / extra).write_text("# unrelated input\n")
+    env = {**os.environ, "FAIL_CODE": str(fail_code)}
+    subprocess.run(["sh", "-c", executor.field_command("structure_mask_prepass.txt")],
+                   cwd=run_dir, check=True, env=env)
+    return (run_dir / "structure_mask_prepass.log").read_text(), \
+        (run_dir / "structure_mask_prepass.exit_code").read_text().strip()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_the_prepass_runs_each_part_in_turn_into_one_log(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 3, extras=[
+        "structure_mask_prepass_01_field01.txt", "structure_mask_prepass_04.txt"])
+
+    assert code == "0"
+    runs = [line for line in log.splitlines() if line.startswith("fake topas")]
+    assert runs == [f"fake topas structure_mask_prepass_0{i}.txt" for i in (1, 2, 3)]
+    assert "fake topas structure_mask_prepass.txt" not in log      # shared input never run alone
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_the_prepass_stops_at_the_first_failing_part_with_its_code(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 3, fail_code=139)
+
+    assert code == "139"
+    assert "structure_mask_prepass_03.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+@pytest.mark.parametrize("missing", [(2,), (1, 2, 3)])
+def test_missing_parts_fail_instead_of_skipping_a_structure_or_running_the_shared_input(tmp_path, monkeypatch, missing):
+    log, code = _run_prepass(tmp_path, monkeypatch, 3, missing=missing)
+
+    assert code == "1"
+    assert f"Missing or empty pre-pass input: structure_mask_prepass_{missing[0]:02d}.txt" in log
+    assert "fake topas structure_mask_prepass.txt" not in log
+    assert "fake topas structure_mask_prepass_03.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_a_prepass_made_before_the_parts_runs_as_one_input(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 0, extras=["structure_mask_prepass_01_field01.txt"])
+
+    assert code == "0"
+    assert "fake topas structure_mask_prepass.txt" in log
+    assert "_field01.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_a_prepass_whose_log_cannot_be_opened_is_not_recorded_as_done(tmp_path, monkeypatch):
+    """The shell skips the whole group then: no TOPAS ran, so no mask exists to read."""
+    monkeypatch.setenv("TOPAS_BIN", "/bin/false")
+    field = tmp_path / "topas_field01.txt"
+    field.write_text("# field\n")
+    structure_metrics.write_mask_prepass(field, ["CTV"])
+    (tmp_path / "structure_mask_prepass.log").mkdir()
+
+    subprocess.run(["sh", "-c", executor.field_command("structure_mask_prepass.txt")],
+                   cwd=tmp_path, check=True, capture_output=True)
+
+    assert (tmp_path / "structure_mask_prepass.exit_code").read_text().strip() == "1"

@@ -43,6 +43,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
+from textwrap import dedent
 from typing import List, Optional
 
 from . import config, portable, provenance, results, structure_metrics, topas_include
@@ -201,12 +202,58 @@ def field_command(topas_file: str) -> str:
 
     ``echo $?`` captures the exit status of TOPAS itself (the redirections do not change
     it), so the sentinel distinguishes a clean finish from a crash.
+
+    The mask pre-pass is one TOPAS run per structure (#175), see :func:`_prepass_command`.
     """
     q = shlex.quote
+    if Path(topas_file).name == structure_metrics.MASK_PREPASS_FILE:
+        return _prepass_command(topas_file)
     return (
         f"{q(topas_bin())} {q(topas_file)} > {q(log_name(topas_file))} 2>&1; "
         f"echo $? > {q(exit_code_name(topas_file))}"
     )
+
+
+def _prepass_command(topas_file: str) -> str:
+    """Run the pre-pass's per-structure inputs one after another, as one job.
+
+    One log and one exit code for the whole pre-pass, as before: each part's output is
+    appended under a header line, and the first part that fails ends the job with its exit
+    code. Read the shared input's list at job start. A glob could silently skip a missing
+    override or pick up a field with a similar basename. Only a legacy input with its own
+    mask scorers can run without parts.
+    """
+    q = shlex.quote
+    topas, log = q(topas_bin()), q(log_name(topas_file))
+    shared = q(topas_file)
+    extract = q(rf"s/{structure_metrics.PREPASS_PART_ENTRY}.*/\1/p")
+    scorer = q(r"^[[:space:]]*sv:Sc/[^/]+/OnlyIncludeIfInRTStructure[[:space:]]*=")
+    # rc starts as a failure and is reset inside the group: when the log cannot be opened, the
+    # shell skips the group, and the job must not then record a pre-pass that never ran as 0.
+    return dedent(f"""\
+        rc=1
+        {{
+            rc=0
+            if ! parts=$(LC_ALL=C sed -nE {extract} {shared}); then
+                rc=1
+            elif [ -n "$parts" ]; then
+                for part in $parts; do
+                    if [ ! -f "$part" ] || [ ! -s "$part" ]; then
+                        echo "Missing or empty pre-pass input: $part"
+                        rc=1
+                        break
+                    fi
+                    echo "=== PregDos pre-pass: $part ==="
+                    {topas} "$part" || {{ rc=$?; break; }}
+                done
+            elif grep -Eq {scorer} {shared}; then
+                {topas} {shared} || rc=$?
+            else
+                echo "No mask scorers or parts in" {shared}
+                rc=1
+            fi
+        }} > {log} 2>&1
+        echo $rc > {q(exit_code_name(topas_file))}""")
 
 
 def _with_prologue(script: str) -> str:
@@ -604,7 +651,7 @@ def _submit_local(run_dir: Path, topas_files: List[str], info: RunInfo) -> None:
 
 
 def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str, str]:
-    """Snapshot the one table included by PregDos's generated fields and mask pre-pass.
+    """Snapshot the CT-number-to-material table included by PregDos's generated fields.
 
     dicomexport >= 2.0 pastes the table into the field (``-S``) and records its SHA-256, so
     the identity comes from the field itself: it is what TOPAS reads, whatever has happened
@@ -632,9 +679,8 @@ def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str
 def _first_field(topas_files: List[str]) -> Optional[str]:
     """The first field input among the files to submit, never the mask pre-pass.
 
-    The run's provenance is read from it.  The pre-pass is submitted first when structures are
-    scored, and it carries the pasted material table but not dicomexport's header, so reading
-    the record from it left every such run without one (#161).
+    The pre-pass is submitted first when structures are scored. It lacks dicomexport's
+    header (#161) and uses a separate vacuum table (#175).
     """
     return next((f for f in topas_files if Path(f).name != structure_metrics.MASK_PREPASS_FILE), None)
 
@@ -703,8 +749,13 @@ def field_status(run_dir: str | os.PathLike, topas_file: str) -> str:
 _SIGNAL_HINTS = {
     sig: hint
     for name, hint in (
-        ("SIGKILL", "the machine most likely ran out of memory"),
-        ("SIGSEGV", "usually out of memory too, when the kernel cannot back an allocation"),
+        ("SIGKILL", "out of memory, most likely: the machine's, or the job's own limit "
+                    "(on SLURM, [scheduler] memory)"),
+        # Not asserted to be memory: a corrupted TOPAS/Geant4 build segfaults the same way, and
+        # a user told "out of memory" goes looking in the wrong place (#175).
+        ("SIGSEGV", "a crash inside TOPAS/Geant4: running out of memory is one cause, a broken "
+                    "TOPAS or Geant4 installation another; the end of the log and the kernel "
+                    "log (dmesg) tell them apart"),
     )
     if (sig := getattr(signal, name, None)) is not None
 }
