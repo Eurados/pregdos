@@ -622,6 +622,10 @@ module load topas/4.3.0
   its CPU count** (`DefMemPerCPU` × CPUs). The structure-mask pre-pass asks for one CPU, so it
   gets one CPU's worth of memory and is the first job to be OOM-killed (#173). On such a
   cluster, set `memory` to what a field needs. It applies to every job, the pre-pass included.
+- **`memory` also sets how many threads a field gets.** PregDos estimates each field's memory
+  and lowers its thread count, and its `--cpus-per-task`, until the estimate fits `memory`
+  (#175). With `memory` empty, it cannot, and a field gets `cpus_per_task` threads whatever it
+  needs. See "Fewer threads when memory is short" in [usage_webgui.md](usage_webgui.md).
 - **`submit_as_user = ""`** stops PregDos dropping privileges to a `slurm` account. The default
   `"auto"` is for the shipped container, which runs as root; a site install submits as its own
   service account.
