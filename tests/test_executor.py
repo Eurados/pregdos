@@ -1093,3 +1093,18 @@ def test_a_prepass_made_before_the_parts_runs_as_one_input(tmp_path, monkeypatch
     assert code == "0"
     assert "fake topas structure_mask_prepass.txt" in log
     assert "_field01.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_a_prepass_whose_log_cannot_be_opened_is_not_recorded_as_done(tmp_path, monkeypatch):
+    """The shell skips the whole group then: no TOPAS ran, so no mask exists to read."""
+    monkeypatch.setenv("TOPAS_BIN", "/bin/false")
+    field = tmp_path / "topas_field01.txt"
+    field.write_text("# field\n")
+    structure_metrics.write_mask_prepass(field, ["CTV"])
+    (tmp_path / "structure_mask_prepass.log").mkdir()
+
+    subprocess.run(["sh", "-c", executor.field_command("structure_mask_prepass.txt")],
+                   cwd=tmp_path, check=True, capture_output=True)
+
+    assert (tmp_path / "structure_mask_prepass.exit_code").read_text().strip() == "1"

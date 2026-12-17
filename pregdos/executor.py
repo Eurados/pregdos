@@ -228,9 +228,12 @@ def _prepass_command(topas_file: str) -> str:
     shared = q(topas_file)
     extract = q(rf"s/{structure_metrics.PREPASS_PART_ENTRY}.*/\1/p")
     scorer = q(r"^[[:space:]]*sv:Sc/[^/]+/OnlyIncludeIfInRTStructure[[:space:]]*=")
+    # rc starts as a failure and is reset inside the group: when the log cannot be opened, the
+    # shell skips the group, and the job must not then record a pre-pass that never ran as 0.
     return dedent(f"""\
-        rc=0
+        rc=1
         {{
+            rc=0
             if ! parts=$(LC_ALL=C sed -nE {extract} {shared}); then
                 rc=1
             elif [ -n "$parts" ]; then
