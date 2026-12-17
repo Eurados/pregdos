@@ -23,7 +23,7 @@ and auto-reaped after ~30 days so stale runs do not pile up.
       topas_field01.exit_code
       topas_field01_<scorer>.csv
       structure_mask_prepass.txt
-      structure_mask_prepass_<nn>.txt        (one TOPAS run per structure)
+      structure_mask_prepass_<nn>.txt        (one TOPAS run each, of one or more structures)
       structure_mask_<structure>.npz          (bit-packed; TOPAS's .bin until the metrics are read)
       structure_metrics.json
       topas_field01_LETd.dcm, topas_field01_LETt.dcm

@@ -202,14 +202,16 @@ def set_thread_count(path: str | os.PathLike, threads: int) -> None:
 LOCAL_MEMORY_RESERVE = 2 * field_memory.GIB
 
 
-def _pin_threads(run_dir: Path, topas_files: List[str], budget: Optional[int],
+def _fit_to_memory(run_dir: Path, topas_files: List[str], budget: Optional[int],
                  budget_is: str) -> tuple[dict[str, int], List[str], List[str]]:
-    """Pin each input's thread count; ``(threads, notes, errors)``.
+    """Fit each input to ``budget`` bytes of memory; ``(threads, notes, errors)``.
 
     A field gets :func:`_cpus_per_task` threads, or fewer when its estimated memory
-    (:mod:`pregdos.field_memory`) would not fit ``budget`` bytes.  Each lowering is a note for
-    the user, saying what was estimated and what ``budget_is``.  No budget, or an estimate that
-    cannot be made, leaves the CPU count: the estimate only ever helps a run, never stops one.
+    (:mod:`pregdos.field_memory`) would not fit.  Each lowering is a note for the user, saying
+    what was estimated and what ``budget_is``.  The mask pre-pass stays on one thread, and masks
+    as many structures a TOPAS run as fit (:func:`_group_prepass`).  No budget, or an estimate
+    that cannot be made, leaves the CPU count and one structure a run: the estimate only ever
+    helps a run, never stops one.
     """
     threads: dict[str, int] = {}
     notes: List[str] = []
@@ -217,7 +219,9 @@ def _pin_threads(run_dir: Path, topas_files: List[str], budget: Optional[int],
     ct_cache: dict = {}
     for topas_file in topas_files:
         wanted = chosen = _cpus_per_task(topas_file)
-        if budget is not None and Path(topas_file).name != structure_metrics.MASK_PREPASS_FILE:
+        if Path(topas_file).name == structure_metrics.MASK_PREPASS_FILE:
+            notes += _group_prepass(run_dir, budget, budget_is)
+        elif budget is not None:
             try:
                 memory = _field_memory(run_dir, topas_file, ct_cache)
             except Exception as exc:  # an estimate, never a reason to fail a submission
@@ -240,6 +244,36 @@ def _pin_threads(run_dir: Path, topas_files: List[str], budget: Optional[int],
             errors.append(f"could not set the thread count in {topas_file}: {exc}")
         threads[topas_file] = chosen
     return threads, notes, errors
+
+
+def _group_prepass(run_dir: Path, budget: Optional[int], budget_is: str) -> List[str]:
+    """Group the pre-pass's structures into as few TOPAS runs as ``budget`` allows (#175).
+
+    Every run reads the CT again, so fewer runs are quicker; every structure in a run holds a
+    full-CT mask, so more of them need more memory.  Without a budget, one structure a run.
+    Notes for the user, as :func:`_fit_to_memory`'s.
+    """
+    per_run, notes = 1, []
+    if budget is not None:
+        try:
+            text = read_text_lenient(run_dir / structure_metrics.MASK_PREPASS_FILE)
+            dicom_dir = structure_metrics._resolve_topas_path(
+                run_dir, structure_metrics.parameter_value(text, "Ge/Patient/DicomDirectory"))
+            voxels = math.prod(structure_metrics._ct_series(dicom_dir).shape)
+            structures = len(structure_metrics._prepass_structures(run_dir))
+        except Exception as exc:  # an estimate, never a reason to fail a submission
+            notes.append(f"The structure mask pre-pass: its memory could not be estimated ({exc}), "
+                         f"so it masks one structure a run.")
+        else:
+            per_run = field_memory.structures_per_prepass_run(budget, voxels, structures)
+            if (need := field_memory.prepass_bytes(voxels, 1)) > budget:
+                notes.append(f"The structure mask pre-pass may run out of memory: it needs about "
+                             f"{_gib(need)} for one structure, and {_gib(budget)} {budget_is}.")
+    try:
+        structure_metrics.group_prepass(run_dir, per_run)
+    except OSError as exc:
+        notes.append(f"The structure mask pre-pass could not be regrouped ({exc}).")
+    return notes
 
 
 def _gib(n: int) -> str:
@@ -316,7 +350,11 @@ def _prepass_command(topas_file: str) -> str:
             if ! parts=$(LC_ALL=C sed -nE {extract} {shared}); then
                 rc=1
             elif [ -n "$parts" ]; then
+                previous=
                 for part in $parts; do
+                    # One line a structure: an input holding several is listed once for each.
+                    [ "$part" = "$previous" ] && continue
+                    previous=$part
                     if [ ! -f "$part" ] || [ ! -s "$part" ]; then
                         echo "Missing or empty pre-pass input: $part"
                         rc=1
@@ -636,7 +674,7 @@ def _launch_local_worker(run_dir: Path, studies_root: Path, info: RunInfo) -> No
     budget = field_memory.available_memory()
     if budget is not None:
         budget = max(0, budget - LOCAL_MEMORY_RESERVE)
-    _, info.notes, errors = _pin_threads(run_dir, [f.topas_file for f in info.fields], budget,
+    _, info.notes, errors = _fit_to_memory(run_dir, [f.topas_file for f in info.fields], budget,
                                          "is free on this machine")
     info.notes += errors
     script = "; ".join(field_command(f.topas_file) for f in info.fields)
@@ -803,7 +841,7 @@ def submit_run(run_dir: str | os.PathLike, topas_files: List[str], partition: Op
     # study and submitting it.  On SLURM it is also lowered to fit `[scheduler] memory` (#175);
     # a local run is fitted to the machine when it starts, see _launch_local_worker.
     budget = field_memory.parse_slurm_memory(config.load().scheduler.memory) if backend == SLURM else None
-    threads, notes, errors = _pin_threads(run_dir, topas_files, budget, "is the job's memory limit "
+    threads, notes, errors = _fit_to_memory(run_dir, topas_files, budget, "is the job's memory limit "
                                           "([scheduler] memory)")
     info.notes += notes
     info.errors += errors

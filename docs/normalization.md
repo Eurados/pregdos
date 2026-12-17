@@ -49,25 +49,35 @@ against the hotter single-point centroid.
 Written by `write_prepass_input()` in `pregdos/structure_metrics.py`, run before the fields,
 and read back by `compute_metrics()`.
 
-### One TOPAS run per structure
+### Structures per TOPAS run
 
-`structure_mask_prepass.txt` holds what every structure's run shares: the geometry, a
-one-material table (below), the dummy source and `Ts/NumberOfThreads = 1`. It is not run on
-its own. Each `structure_mask_prepass_NN.txt` includes it and adds the mask scorer of one
-structure. The pre-pass job runs only the numbered inputs listed in the shared file, in
-order. A missing or empty input fails the job. When PregDos reads the metrics, it checks
-that each listed input still contains the expected structure's scorer. Older runs (#175)
-with mask scorers in the shared file itself still run as a single input.
+`structure_mask_prepass.txt` holds what every run shares: the geometry, a one-material table
+(below), the dummy source and `Ts/NumberOfThreads = 1`. It is not run on its own. Each
+`structure_mask_prepass_NN.txt` includes it and adds the mask scorers of some structures. The
+shared file lists every structure against the input that masks it. The pre-pass job runs those
+inputs in order, each once. A missing or empty input fails the job. When PregDos reads the
+metrics, it checks that each listed input still holds the scorers of exactly its structures.
+Older runs (#175) with mask scorers in the shared file itself still run as a single input.
 
 The job writes one log, `structure_mask_prepass.log`, where each run's output follows a
 `=== PregDos pre-pass: <file> ===` line. The first TOPAS failure ends the job and sets its
 exit code.
 
-The reason is memory. A mask scorer covers the whole CT, and TOPAS holds its sum array twice:
-the master and the worker thread each keep one, even with one thread. So a mask costs
-**16 bytes a CT voxel** while TOPAS runs, 2.6 GiB for a 512×512×658 CT. With every structure
-in one run, 35 structures needed about 90 GiB. With one run per structure, the peak is that of
-one structure, however many are selected.
+How many structures go into one run is a trade between memory and time. A mask scorer covers
+the whole CT, and TOPAS holds its sum array twice: the master and the worker thread each keep
+one, even with one thread. With TOPAS's bit of RTSTRUCT membership, a structure costs
+**16.1 bytes a CT voxel** while TOPAS runs, 2.6 GiB for a 512×512×658 CT. With every structure
+in one run, 35 structures needed about 90 GiB. But every run reads the CT and rasterises
+anew, so fewer runs are quicker.
+
+A conversion writes one structure a run. When the run is submitted (SLURM) or starts
+(local), `executor._group_prepass` regroups them into as many structures a run as fit the
+memory a run may take, the same budget the fields' thread counts are fitted to: on SLURM
+`[scheduler] memory`, locally what is free less 2 GiB. The estimate is
+`field_memory.prepass_bytes`: 15 B a CT voxel, plus 16.1 B a voxel a structure, plus 10 %,
+within 1 % of the head phantom's runs with 1, 2, 4 and 8 structures (1.36, 2.06, 3.47 and
+6.28 GiB). Without a budget, a run masks one structure, and the peak is that of one structure
+however many are selected. A regrouping keeps each mask's file name.
 
 ### The scorer
 

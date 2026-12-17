@@ -228,6 +228,10 @@ thread count is never raised, and a run is never refused: a field that does not 
 one thread runs on one, with a warning that it may run out of memory. Fewer threads make a
 field slower, not less accurate.
 
+The structure-mask pre-pass is fitted to the same memory the other way round: it always runs
+on one thread, and masks as many structures in one TOPAS run as fit, one when the memory is
+not known. Fewer runs are quicker, since each reads the CT again.
+
 The estimate is calibrated on OpenTOPAS 4.3.0 with PregDos's default physics, and adds 10 %.
 The details are in `pregdos/field_memory.py`.
 

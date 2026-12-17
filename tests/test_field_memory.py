@@ -103,3 +103,17 @@ def test_materials_are_the_distinct_ct_numbers_clamped_to_the_table():
 def test_free_memory_is_unknown_off_linux(monkeypatch):
     monkeypatch.setattr(field_memory.sys, "platform", "darwin")
     assert field_memory.available_memory() is None
+
+
+@pytest.mark.parametrize("structures, measured_gib", [(1, 1.36), (2, 2.06), (4, 3.47), (8, 6.28)])
+def test_the_prepass_estimate_matches_the_head_phantom_runs(structures, measured_gib):
+    """Vacuum, one thread, BODY and other structures of the 46.4 M-voxel head phantom (#175)."""
+    raw = field_memory.prepass_bytes(46_399_488, structures) / field_memory.MARGIN / GIB
+    assert raw == pytest.approx(measured_gib, rel=0.02)
+
+
+def test_structures_per_prepass_run_are_the_most_that_fit_and_never_below_one():
+    voxels = 46_399_488
+    assert field_memory.structures_per_prepass_run(field_memory.prepass_bytes(voxels, 4), voxels, 35) == 4
+    assert field_memory.structures_per_prepass_run(100 * GIB, voxels, 3) == 3      # never more than there are
+    assert field_memory.structures_per_prepass_run(GIB, voxels, 35) == 1
