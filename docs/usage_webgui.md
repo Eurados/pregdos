@@ -196,11 +196,12 @@ When you submit the run, PregDos selects an executor:
 - `local` when `PREGDOS_EXECUTOR=local`, or when `auto` does not find SLURM.
 
 On SLURM, a **Partition** dropdown sits next to the submit button. It lists the partitions
-`sinfo` shows, each with its CPUs and memory per node and its time limit. Partitions that are
-down are greyed out. **SLURM default** sends the run to SLURM's own default partition, which the
-option names. The site's `[scheduler] partition` is preselected when set, and
-`[scheduler] partitions` can narrow the list. If `sinfo` cannot be read, the page says where
-the run goes instead. On the local backend there is no dropdown.
+`sinfo` shows, by name, each with its CPUs and memory per node and its time limit. Partitions
+that are down are greyed out. The preselected partition is the one the run last went to (for a
+rerun), else the site's `[scheduler] partition`, else SLURM's own default partition, so the run
+always names the partition it goes to. `[scheduler] partitions` can narrow the list. If `sinfo`
+cannot be read, the page says where the run goes instead. On the local backend there is no
+dropdown.
 
 The run detail page shows the status and progress for each field. Local runs are processed by
 a FIFO scheduler. SLURM runs record the submitted job IDs and the partition. The run page

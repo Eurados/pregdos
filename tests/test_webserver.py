@@ -3501,13 +3501,15 @@ def test_the_local_backend_shows_no_partition(client, tmp_path):
     assert 'name="partition"' not in body and "Partition" not in body
 
 
-def test_slurm_offers_its_partitions_with_slurms_default_first(client, tmp_path, monkeypatch, mocker):
+def test_slurm_offers_its_partitions_by_name_with_its_default_preselected(client, tmp_path, monkeypatch, mocker):
+    """#172: SLURM's default is the partition shown first, by its name, not an option of its own."""
     _slurm(monkeypatch, mocker)
     run_id, _ = _converted_run(tmp_path)
 
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
 
-    assert '<option value="" selected>SLURM default (debug)</option>' in body
+    assert '<option value="debug" selected>debug — 28 CPUs, ' in body
+    assert 'value=""' not in body and "SLURM default" not in body
     assert '<option value="long">long — 64 CPUs, 500 GB, max 7-00:00:00</option>' in body
     assert '<option value="broken" disabled>broken — 8 CPUs, 16 GB, max 2:00:00, down</option>' in body
 
@@ -3568,6 +3570,20 @@ def test_rerun_preselects_the_partition_the_run_went_to(client, tmp_path, monkey
 
     assert "Rerun" in body
     assert '<option value="long" selected>' in body
+
+
+def test_rerun_of_a_run_sent_to_slurms_default_preselects_it_by_name(client, tmp_path, monkeypatch, mocker,
+                                                                     write_config):
+    """Runs submitted before #172 recorded "" for SLURM's default; the rerun names it."""
+    write_config('[scheduler]\npartition = "long"\n')
+    _slurm(monkeypatch, mocker)
+    run_id, run_dir = _completed_run(tmp_path)
+    info = json.loads((run_dir / "run.json").read_text())
+    (run_dir / "run.json").write_text(json.dumps({**info, "backend": "slurm", "partition": ""}))
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert '<option value="long" selected>' in body      # the site's choice comes before SLURM's
 
 
 def test_rerun_can_go_to_another_partition(client, tmp_path, monkeypatch, mocker):
