@@ -1634,7 +1634,7 @@ def run_progress_fragment(study, run_id):
         "html": render_template(
             "_run_progress.html",
             status=status, etr=etr, progress=progress,
-            backend=info.backend if info else None,
+            backend=reporting.execution_field(info) if info else None,
             submitted=info.submitted if info else None,
         ),
         "results_html": results_html,
@@ -1676,7 +1676,7 @@ def run_detail(study, run_id):
         etr=etr,
         results_html=results_html,
         files=files,
-        backend=info.backend if info else None,
+        backend=reporting.execution_field(info) if info else None,
         submitted=info.submitted if info else None,
         can_cancel=status in (executor.RUNNING, executor.QUEUED),
         can_rerun=can_rerun,

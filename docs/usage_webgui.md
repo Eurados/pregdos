@@ -203,8 +203,9 @@ option names. The site's `[scheduler] partition` is preselected when set, and
 the run goes instead. On the local backend there is no dropdown.
 
 The run detail page shows the status and progress for each field. Local runs are processed by
-a FIFO scheduler. SLURM runs record the submitted job IDs and the partition, which the CSV and
-PDF reports show under **Executed on**.
+a FIFO scheduler. SLURM runs record the submitted job IDs and the partition. The run page
+shows the partition next to the backend, and the CSV and PDF reports show it under
+**Executed on**, in the same words.
 
 Every field writes:
 

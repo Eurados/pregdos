@@ -352,4 +352,4 @@ def test_a_partly_self_overridden_structure_is_not_called_wholly_overridden():
 def test_the_report_says_where_the_run_executed(backend, partition, shown):
     from pregdos import executor
     info = executor.RunInfo(backend=backend, submitted="now", partition=partition)
-    assert reporting._execution_field(info) == shown
+    assert reporting.execution_field(info) == shown
