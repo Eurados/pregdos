@@ -11,9 +11,9 @@ dicomexport >= 2.0 pastes each such file between two marker lines::
 bare name resolved to.  The SHA-256 covers the file's bytes: the block without the extra LF.
 
 PregDos passes the CT-number-to-material table as the **first** ``-S``, so
-:func:`material_table` is the first block.  Three places read it: the run's provenance
-(:mod:`pregdos.executor`), the mask pre-pass that copies it, and the structure mass
-(:mod:`pregdos.structure_metrics`).
+:func:`material_table` is the first block. PregDos reads it for the run's provenance
+(:mod:`pregdos.executor`) and structure masses (:mod:`pregdos.structure_metrics`).
+The mask pre-pass skips all pasted blocks and uses its own vacuum table.
 """
 
 from __future__ import annotations

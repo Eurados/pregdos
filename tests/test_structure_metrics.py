@@ -74,7 +74,7 @@ def test_each_structure_gets_a_run_of_its_own(tmp_path):
 
 
 def test_rewriting_the_prepass_drops_parts_no_longer_wanted(tmp_path):
-    """The executor runs every part on disk, so a stale one would run a structure again."""
+    """Rewriting the shared list also cleans up the obsolete inputs on disk."""
     topas = tmp_path / "topas_field01.txt"
     topas.write_text(_GEOMETRY)
     structure_metrics.write_mask_prepass(topas, ["A", "B", "C"])
@@ -474,6 +474,31 @@ def test_overrides_alone_make_no_prepass(tmp_path):
     topas = tmp_path / "topas_field01.txt"
     topas.write_text('s:Ge/Patient/DicomDirectory = "../dicom"\n')
     assert structure_metrics.write_mask_prepass(topas, [], overridden=["Hip implant"]) is None
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "wrong scorer", "truncated"])
+def test_a_lost_override_part_cannot_silently_hide_overlap_warnings(tmp_path, cached, damage):
+    field = tmp_path / "topas_field01.txt"
+    field.write_text("# CONFIG_DIR: /cfg\n# MATERIAL_OVERRIDE: Hip implant=G4_Ti\n" + _GEOMETRY)
+    structure_metrics.write_mask_prepass(field, ["CTV"], overridden=["Hip implant"])
+    (tmp_path / "structure_mask_prepass.exit_code").write_text("0\n")
+    if cached:
+        (tmp_path / structure_metrics.METRICS_FILE).write_text('{"structures": {"CTV": {}}}')
+
+    ctv, implant = structure_metrics.prepass_parts(tmp_path)
+    if damage == "missing":
+        implant.unlink()
+    elif damage == "truncated":
+        implant.write_text(implant.read_text().split("/OutputFile")[0])
+    else:
+        implant.write_text(ctv.read_text())
+
+    metrics, warnings = structure_metrics.ensure_metrics(tmp_path)
+
+    assert metrics is None
+    assert len(warnings) == 1
+    assert implant.name in warnings[0] and "Hip implant" in warnings[0]
 
 
 def test_metrics_record_how_much_of_a_structure_an_override_covers(tmp_path, monkeypatch):

@@ -43,6 +43,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
+from textwrap import dedent
 from typing import List, Optional
 
 from . import config, portable, provenance, results, structure_metrics, topas_include
@@ -218,23 +219,38 @@ def _prepass_command(topas_file: str) -> str:
 
     One log and one exit code for the whole pre-pass, as before: each part's output is
     appended under a header line, and the first part that fails ends the job with its exit
-    code -- the remaining masks would fail the same way, and metrics need all of them.  The
-    parts are found by glob when the job runs, so a rerun runs what is on disk.  A run made
-    before #175 has no parts, and runs its single pre-pass input as it always did.
+    code. Read the shared input's list at job start. A glob could silently skip a missing
+    override or pick up a field with a similar basename. Only a legacy input with its own
+    mask scorers can run without parts.
     """
     q = shlex.quote
     topas, log = q(topas_bin()), q(log_name(topas_file))
-    parts = f"{structure_metrics.PREPASS_PART_PREFIX}[0-9]*.txt"
-    return (
-        f": > {log}; rc=0; n=0; "
-        f"for part in {parts}; do "
-        f'[ -e "$part" ] || continue; n=$((n + 1)); '
-        f'echo "=== PregDos pre-pass: $part ===" >> {log}; '
-        f'{topas} "$part" >> {log} 2>&1 || {{ rc=$?; break; }}; '
-        f"done; "
-        f"if [ $n -eq 0 ]; then {topas} {q(topas_file)} >> {log} 2>&1; rc=$?; fi; "
-        f"echo $rc > {q(exit_code_name(topas_file))}"
-    )
+    shared = q(topas_file)
+    extract = q(rf"s/{structure_metrics.PREPASS_PART_ENTRY}.*/\1/p")
+    scorer = q(r"^[[:space:]]*sv:Sc/[^/]+/OnlyIncludeIfInRTStructure[[:space:]]*=")
+    return dedent(f"""\
+        rc=0
+        {{
+            if ! parts=$(LC_ALL=C sed -nE {extract} {shared}); then
+                rc=1
+            elif [ -n "$parts" ]; then
+                for part in $parts; do
+                    if [ ! -f "$part" ] || [ ! -s "$part" ]; then
+                        echo "Missing or empty pre-pass input: $part"
+                        rc=1
+                        break
+                    fi
+                    echo "=== PregDos pre-pass: $part ==="
+                    {topas} "$part" || {{ rc=$?; break; }}
+                done
+            elif grep -Eq {scorer} {shared}; then
+                {topas} {shared} || rc=$?
+            else
+                echo "No mask scorers or parts in" {shared}
+                rc=1
+            fi
+        }} > {log} 2>&1
+        echo $rc > {q(exit_code_name(topas_file))}""")
 
 
 def _with_prologue(script: str) -> str:
@@ -632,7 +648,7 @@ def _submit_local(run_dir: Path, topas_files: List[str], info: RunInfo) -> None:
 
 
 def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str, str]:
-    """Snapshot the one table included by PregDos's generated fields and mask pre-pass.
+    """Snapshot the CT-number-to-material table included by PregDos's generated fields.
 
     dicomexport >= 2.0 pastes the table into the field (``-S``) and records its SHA-256, so
     the identity comes from the field itself: it is what TOPAS reads, whatever has happened
@@ -660,9 +676,8 @@ def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str
 def _first_field(topas_files: List[str]) -> Optional[str]:
     """The first field input among the files to submit, never the mask pre-pass.
 
-    The run's provenance is read from it.  The pre-pass is submitted first when structures are
-    scored, and it carries the pasted material table but not dicomexport's header, so reading
-    the record from it left every such run without one (#161).
+    The pre-pass is submitted first when structures are scored. It lacks dicomexport's
+    header (#161) and uses a separate vacuum table (#175).
     """
     return next((f for f in topas_files if Path(f).name != structure_metrics.MASK_PREPASS_FILE), None)
 

@@ -39,6 +39,9 @@ MASK_PREPASS_FILE = "structure_mask_prepass.txt"
 PREPASS_FILE = MASK_PREPASS_FILE
 #: One TOPAS input per structure, each including :data:`PREPASS_FILE` (#175).
 PREPASS_PART_PREFIX = "structure_mask_prepass_"
+# Shared with the executor's sed command (POSIX ERE). Only the numbered filename
+# is passed to the shell. Everything after the colon is the DICOM structure name.
+PREPASS_PART_ENTRY = rf"^#   ({PREPASS_PART_PREFIX}[0-9]+[.]txt): "
 
 #: The whole CT as one material: vacuum, the composition and density of ``G4_Galactic``.
 #: Structure membership is geometry -- the RTSTRUCT contours against the CT voxels -- and does
@@ -229,8 +232,7 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
         's:So/PregDosMaskDummy/BeamAngularDistribution = "None"',
         "i:So/PregDosMaskDummy/NumberOfHistoriesInRun = 1",
     ]
-    # A rerun of a conversion with fewer structures must not leave a stale part behind: the
-    # executor runs every part it finds.
+    # Keep the run directory in sync with the list above when rewriting a conversion.
     for stale in prepass_parts(run_dir):
         stale.unlink()
     write_text_exact(run_dir / PREPASS_FILE, "\n".join(lines).rstrip() + "\n")
@@ -259,7 +261,7 @@ def write_mask_prepass(reference_topas: str | Path, structures: Iterable[str],
     """Compatibility wrapper used by the web route.
 
     ``reference_topas`` is one generated field input inside the run directory.  The pre-pass
-    lands next to it and reuses its DICOM and HU-table paths.
+    lands next to it and reuses its DICOM geometry.
     """
     reference = Path(reference_topas)
     return write_prepass_input(reference.parent, reference, structures, overridden)
@@ -321,7 +323,7 @@ def _load_ct(dicom_dir: Path) -> CTData:
 
 
 def _density_from_hu(hu: np.ndarray, material_table: topas_include.InlineInclude | Path) -> np.ndarray:
-    """Mass density per voxel, from the table pasted into the pre-pass or, for a run
+    """Mass density per voxel, from the table pasted into a field input or, for a run
     converted by dicomexport 1.x, the file its ``includeFile`` names.
 
     The table is checked as TOPAS would read it (:mod:`pregdos.ct_table`, #131): the correction
@@ -356,7 +358,30 @@ def _prepass_structures(run_dir: Path) -> list[tuple[str, str]]:
     prepass = run_dir / PREPASS_FILE
     if not prepass.is_file():
         return []
-    text = "\n".join(read_text_lenient(p) for p in [prepass, *prepass_parts(run_dir)])
+    text = read_text_lenient(prepass)
+    parts = re.findall(PREPASS_PART_ENTRY + r"(.*)$", text, re.MULTILINE)
+    if not parts:
+        scorers = _mask_scorers(text, legacy=True)
+        if not scorers:
+            raise StructureMetricsError(f"no mask scorers or parts in {PREPASS_FILE}")
+        return scorers
+
+    # A missing override part would silently suppress the overlap warning. Check the
+    # original list even when the job finished successfully and metrics were cached.
+    found = []
+    for filename, structure in parts:
+        try:
+            scorers = _mask_scorers(read_text_lenient(run_dir / filename))
+        except OSError as exc:
+            raise StructureMetricsError(f"missing or unreadable pre-pass input {filename} for {structure}") from exc
+        if len(scorers) != 1 or scorers[0][0] != structure:
+            raise StructureMetricsError(f"expected one mask scorer for {structure} in {filename}")
+        found.extend(scorers)
+    return found
+
+
+def _mask_scorers(text: str, *, legacy: bool = False) -> list[tuple[str, str]]:
+    """Read each mask scorer's structure and output name from a TOPAS input."""
     scorers: dict[str, dict[str, str]] = {}
     pattern = re.compile(
         r'^\s*\w+:Sc/(?P<scorer>[^/]+)/(?P<param>OnlyIncludeIfInRTStructure|OutputFile)\s*=\s*(?P<value>.+?)\s*$',
@@ -381,7 +406,7 @@ def _prepass_structures(run_dir: Path) -> list[tuple[str, str]]:
         for entry in scorers.values()
         if "name" in entry and "safe" in entry
     ]
-    if found:
+    if found or not legacy:
         return found
     for match in re.finditer(r'OnlyIncludeIfInRTStructure\s*=\s*\d+\s*"(?P<name>[^"]+)"', text):
         name = match.group("name")
@@ -415,6 +440,7 @@ def compute_metrics(run_dir: str | Path) -> dict:
     if not prepass.is_file():
         raise StructureMetricsError(f"{PREPASS_FILE} not found")
     text = read_text_lenient(prepass)
+    structures = _prepass_structures(run_dir)
     dicom_dir = _resolve_topas_path(run_dir, parameter_value(text, "Ge/Patient/DicomDirectory"))
     pasted, material_table = _run_material_table(run_dir, text)
     ct = _load_ct(dicom_dir)
@@ -454,7 +480,7 @@ def compute_metrics(run_dir: str | Path) -> dict:
     # each override's mask is reduced to the voxels it actually decides: an enclosing water
     # override listed after a steel implant does not claim the implant's voxels (Codex review
     # of #132).  The masks are kept for the whole loop, as booleans (one byte a voxel).
-    masked = dict(_prepass_structures(run_dir))
+    masked = dict(structures)
     override_masks = []
     claimed = None
     for roi, material in _run_overrides(run_dir):
@@ -463,7 +489,7 @@ def compute_metrics(run_dir: str | Path) -> dict:
         override_masks.append((roi, material, mask if claimed is None else mask & ~claimed))
         claimed = mask.copy() if claimed is None else claimed | mask
 
-    for structure, safe in _prepass_structures(run_dir):
+    for structure, safe in structures:
         mask = read_mask(safe)
         if mask is None:
             continue
@@ -510,18 +536,6 @@ def _write_metrics(run_dir: Path, payload: dict) -> None:
     tmp.replace(target)
 
 
-def _missing_structures(run_dir: Path, metrics: dict) -> list[str]:
-    """Structures the pre-pass scored that ``metrics`` does not cover."""
-    have = metrics.get("structures") or {}
-    return [name for name, _ in _prepass_structures(run_dir) if name not in have]
-
-
-def _masks_present(run_dir: Path) -> bool:
-    """Whether any pre-pass mask is still on disk to recompute from."""
-    return any((run_dir / f"structure_mask_{safe}.bin").is_file()
-               for _, safe in _prepass_structures(run_dir))
-
-
 def load_metrics(run_dir: str | Path) -> dict | None:
     path = Path(run_dir) / METRICS_FILE
     if not path.is_file():
@@ -542,10 +556,12 @@ def _usable_cache(run_dir: Path) -> tuple[dict, list[str]] | None:
     metrics = load_metrics(run_dir)
     if not metrics:
         return None
-    missing = _missing_structures(run_dir, metrics)
+    structures = _prepass_structures(run_dir)
+    have = metrics.get("structures") or {}
+    missing = [name for name, _ in structures if name not in have]
     if not missing:
         return metrics, []
-    if not _masks_present(run_dir):
+    if not any((run_dir / f"structure_mask_{safe}.bin").is_file() for _, safe in structures):
         return metrics, [
             "structure metrics are missing for " + ", ".join(missing)
             + "; re-run the structure mask pre-pass to restore them"
@@ -556,8 +572,13 @@ def _usable_cache(run_dir: Path) -> tuple[dict, list[str]] | None:
 def ensure_metrics(run_dir: str | Path) -> tuple[dict | None, list[str]]:
     """Return cached metrics, or compute them if the pre-pass has completed."""
     run_dir = Path(run_dir)
-    if cached := _usable_cache(run_dir):
-        return cached
+    try:
+        if cached := _usable_cache(run_dir):
+            return cached
+    except OSError:
+        return None, [f"{PREPASS_FILE} is unreadable"]
+    except StructureMetricsError as exc:
+        return None, [str(exc)]
     prepass_exit = run_dir / "structure_mask_prepass.exit_code"
     if not prepass_exit.is_file():
         return None, []

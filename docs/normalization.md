@@ -54,11 +54,14 @@ and read back by `compute_metrics()`.
 `structure_mask_prepass.txt` holds what every structure's run shares: the geometry, a
 one-material table (below), the dummy source and `Ts/NumberOfThreads = 1`. It is not run on
 its own. Each `structure_mask_prepass_NN.txt` includes it and adds the mask scorer of one
-structure, and the pre-pass job runs them in turn (`executor._prepass_command`). It is one job
-with one log, `structure_mask_prepass.log`, where each run's output follows a
-`=== PregDos pre-pass: <file> ===` line. It also has one exit code: the first run that fails
-ends the job with its code. A run made before this layout (#175) has no parts and runs its
-single input as before.
+structure. The pre-pass job runs only the numbered inputs listed in the shared file, in
+order. A missing or empty input fails the job. When PregDos reads the metrics, it checks
+that each listed input still contains the expected structure's scorer. Older runs (#175)
+with mask scorers in the shared file itself still run as a single input.
+
+The job writes one log, `structure_mask_prepass.log`, where each run's output follows a
+`=== PregDos pre-pass: <file> ===` line. The first TOPAS failure ends the job and sets its
+exit code.
 
 The reason is memory. A mask scorer covers the whole CT, and TOPAS holds its sum array twice:
 the master and the worker thread each keep one, even with one thread. So a mask costs
