@@ -127,20 +127,36 @@ The masses therefore take the table from a field input, not from the pre-pass
 
 ### Reading the mask
 
-The binary file is one little-endian `float64` per CT voxel, so membership is a sign test:
+TOPAS writes one little-endian `float64` per CT voxel, `structure_mask_<structure>.bin`, so
+membership is a sign test: `>= 0` is inside. A file whose bin count differs from the CT's
+voxel count raises rather than being scored around: a mask that does not match the CT means
+the two disagree about the grid, which is precisely the failure the invariant below warns
+about.
+
+That file holds one bit of information in 64, 1.4 GB for a 512×512×658 CT. The first time
+`compute_metrics()` reads it, it reads it in chunks, writes the membership bit-packed to
+`structure_mask_<structure>.npz`, and then deletes the `.bin` and its `.binheader`. The
+`.npz` holds `bits`, which is `np.packbits` of the C-ordered (slice, row, column) mask, and
+`shape`; it is compressed, and a few kB for a typical structure. To read one:
 
 ```python
-mask_raw = np.fromfile(mask_path, dtype="<f8")
-mask = mask_raw.reshape(ct.hu.shape) >= 0
+with np.load("structure_mask_Fetus.npz") as stored:
+    shape = tuple(stored["shape"])
+    mask = np.unpackbits(stored["bits"], count=np.prod(shape)).view(bool).reshape(shape)
 ```
 
-A size mismatch against `ct.hu.size` raises rather than scoring around it — a mask that does
-not match the CT means the two disagree about the grid, which is precisely the failure the
-invariant below warns about.
+The compact file is written under a temporary name and renamed into place before the `.bin`
+is deleted, so a computation stopped at any point leaves one of the two to read. The masks
+are **not** deleted after `structure_metrics.json` is written. They cost only disk, and the
+run directory is reaped on the retention schedule. Keeping them means an incomplete metrics
+computation can be retried instead of becoming permanent.
 
-The masks are **not** deleted after `structure_metrics.json` is written. They cost only disk
-and the run directory is reaped on the retention schedule; keeping them means an incomplete
-metrics computation can be retried instead of becoming permanent.
+`compute_metrics()` runs in the web request that first needs the metrics, so it keeps its own
+memory down as well. It converts the CT to densities one slice at a time and keeps only the
+densities, as `float32`, and it holds one boolean mask at a time plus one per override. That
+is about 6 bytes a CT voxel, where loading the whole CT and its density lookup at once took
+about 50: on a 46 M-voxel head CT the peak went from 2.3 GiB to 0.4 GiB. The masses are
+summed in `float64`; they agree with the earlier `float64` densities to within 1e-8.
 
 ### Why the pre-pass grid cannot drift from the run's
 

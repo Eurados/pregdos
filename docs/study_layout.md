@@ -24,7 +24,7 @@ and auto-reaped after ~30 days so stale runs do not pile up.
       topas_field01_<scorer>.csv
       structure_mask_prepass.txt
       structure_mask_prepass_<nn>.txt        (one TOPAS run per structure)
-      structure_mask_<structure>.bin
+      structure_mask_<structure>.npz          (bit-packed; TOPAS's .bin until the metrics are read)
       structure_metrics.json
       topas_field01_LETd.dcm, topas_field01_LETt.dcm
       rtdose_field<nn>.dcm, rtdose_plan.dcm

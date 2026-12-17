@@ -1528,6 +1528,10 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     run_id, run_dir = _completed_run(tmp_path, "alpha")
     (run_dir / "topas_field01.log").write_text("old log")
     (run_dir / rtdose.bundle_name(run_dir)).write_bytes(b"PK old bundle")
+    # Masks of either form: TOPAS's own, and PregDos's compact one (#175).
+    for mask in ("structure_mask_CTV.bin", "structure_mask_CTV.binheader", "structure_mask_Fetus.npz"):
+        (run_dir / mask).write_bytes(b"old mask")
+    (run_dir / "structure_mask_prepass_01.txt").write_text("# input, kept\n")
     submit = mocker.patch(
         "pregdos.webserver.executor.submit_run",
         return_value=executor.RunInfo(
@@ -1545,6 +1549,8 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     assert not (run_dir / "topas_field01_neutron_BrainStem.csv").exists()
     assert not (run_dir / "topas_field01.log").exists()
     assert not (run_dir / rtdose.bundle_name(run_dir)).exists()
+    assert not list(run_dir.glob("structure_mask_*.bin*")) and not list(run_dir.glob("*.npz"))
+    assert (run_dir / "structure_mask_prepass_01.txt").exists()
 
 
 def test_rerun_refused_when_a_recorded_fields_input_is_missing(client, tmp_path, mocker):
