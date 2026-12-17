@@ -60,9 +60,9 @@ def test_write_mask_prepass_reuses_generated_topas_paths(tmp_path):
     assert "Brain_Stem" not in ctv
 
 
-def test_each_structure_gets_a_run_of_its_own(tmp_path):
-    """One mask scorer per TOPAS run (#175): a full-CT scorer costs 16 B a voxel while TOPAS
-    runs, and in one run they were all held at once."""
+def test_each_structure_gets_a_run_of_its_own_until_memory_says_otherwise(tmp_path):
+    """One mask scorer per TOPAS run when converted (#175): a full-CT scorer costs 16 B a voxel
+    while TOPAS runs, and in one run they were all held at once."""
     topas = tmp_path / "topas_field01.txt"
     topas.write_text(_GEOMETRY)
 
@@ -71,6 +71,40 @@ def test_each_structure_gets_a_run_of_its_own(tmp_path):
     for part in structure_metrics.prepass_parts(tmp_path):
         assert part.read_text().count("/Quantity = ") == 1
     assert structure_metrics._prepass_structures(tmp_path) == [("A", "A"), ("B", "B"), ("C", "C")]
+
+
+def test_the_prepass_regroups_to_as_many_structures_a_run_as_asked(tmp_path):
+    """Grouped once the memory a run may take is known, at submission or launch."""
+    topas = tmp_path / "topas_field01.txt"
+    topas.write_text(_GEOMETRY)
+    structure_metrics.write_mask_prepass(topas, ["C", "A", "Femoral Head", "Femoral-Head", "B"])
+    one_each = structure_metrics._prepass_structures(tmp_path)
+
+    assert structure_metrics.group_prepass(tmp_path, 2) == 3
+
+    parts = structure_metrics.prepass_parts(tmp_path)
+    assert [p.name for p in parts] == [f"structure_mask_prepass_0{i}.txt" for i in (1, 2, 3)]
+    assert [p.read_text().count("/Quantity = ") for p in parts] == [2, 2, 1]
+    assert parts[0].read_text().count("includeFile") == 1
+    # Same structures, same order, same mask files: a regrouping renames no mask.
+    assert structure_metrics._prepass_structures(tmp_path) == one_each
+    header = [ln for ln in (tmp_path / "structure_mask_prepass.txt").read_text().splitlines()
+              if ln.startswith("#   structure_mask_prepass_")]
+    assert header == ["#   structure_mask_prepass_01.txt: A", "#   structure_mask_prepass_01.txt: B",
+                      "#   structure_mask_prepass_02.txt: C", "#   structure_mask_prepass_02.txt: Femoral Head",
+                      "#   structure_mask_prepass_03.txt: Femoral-Head"]
+
+    assert structure_metrics.group_prepass(tmp_path, 10) == 1
+    assert structure_metrics.group_prepass(tmp_path, 1) == 5
+    assert structure_metrics._prepass_structures(tmp_path) == one_each
+
+
+def test_a_prepass_made_before_the_parts_is_not_regrouped(tmp_path):
+    prepass = tmp_path / "structure_mask_prepass.txt"
+    prepass.write_text('sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"\n')
+
+    assert structure_metrics.group_prepass(tmp_path, 4) is None
+    assert prepass.read_text() == 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"\n'
 
 
 def test_rewriting_the_prepass_drops_parts_no_longer_wanted(tmp_path):

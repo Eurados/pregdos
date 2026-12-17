@@ -142,6 +142,30 @@ def fixed_bytes(ct_voxels: int, materials: int) -> int:
     return CT_BYTES_PER_VOXEL * ct_voxels + BYTES_PER_MATERIAL * materials
 
 
+#: Per CT voxel and structure in a mask pre-pass run: the mask scorer's sum, held by the
+#: master and the one worker (16 B), and TOPAS's bit of RTSTRUCT membership.
+PREPASS_BYTES_PER_VOXEL_PER_STRUCTURE = 16.125
+
+
+def prepass_bytes(ct_voxels: int, structures: int) -> int:
+    """A mask pre-pass run of ``structures`` masks: one thread, one material (vacuum).
+
+    Measured on the head phantom with 1, 2, 4 and 8 structures a run: 1.36, 2.06, 3.47 and
+    6.28 GiB, within 1 % of this before the margin."""
+    raw = (fixed_bytes(ct_voxels, 1) + THREAD_OVERHEAD_BYTES
+           + structures * PREPASS_BYTES_PER_VOXEL_PER_STRUCTURE * ct_voxels)
+    return int(raw * MARGIN)
+
+
+def structures_per_prepass_run(budget: int, ct_voxels: int, structures: int) -> int:
+    """The most structures, up to all of them, one pre-pass run can mask within ``budget``;
+    at least 1."""
+    per_run = max(1, structures)
+    while per_run > 1 and prepass_bytes(ct_voxels, per_run) > budget:
+        per_run -= 1
+    return per_run
+
+
 # ---------------------------------------------------------------------------
 # What the machine or the job has
 # ---------------------------------------------------------------------------

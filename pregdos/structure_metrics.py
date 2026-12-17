@@ -6,11 +6,12 @@ cheap TOPAS pre-pass that writes a native-CT-grid mask for each scored RT struct
 then combines that mask with the CT Hounsfield units and the HU-to-material table
 from the generated TOPAS input.
 
-The pre-pass is one TOPAS run per structure (#175): ``structure_mask_prepass.txt`` holds
-what they share, and each ``structure_mask_prepass_NN.txt`` includes it and adds one mask
-scorer.  A full-CT scorer costs 16 bytes a voxel while it runs (master and worker copies of
-a double each), and all of them were held at once in a single run: 35 structures of a
-512x512x658 CT need about 90 GB.  One at a time, the peak is one structure's.
+The pre-pass is one or more TOPAS runs (#175): ``structure_mask_prepass.txt`` holds what they
+share, and each ``structure_mask_prepass_NN.txt`` includes it and adds the mask scorers of some
+structures.  A full-CT scorer costs 16 bytes a voxel while it runs (master and worker copies
+of a double each), and all of them were held at once in a single run: 35 structures of a
+512x512x658 CT need about 90 GB.  A conversion writes one structure a run; at submission, or
+when a local run starts, :func:`group_prepass` puts as many in a run as the memory allows.
 
 The metrics are computed in the web request that first needs them, so they keep memory down
 too: the CT is converted to densities a slice at a time and kept as ``float32``, and each
@@ -38,7 +39,7 @@ import numpy as np
 import pydicom
 
 from . import ct_table, portable, provenance, results, topas_include
-from .textio import read_text_lenient, write_text_exact
+from .textio import read_text_exact, read_text_lenient, write_text_exact
 
 
 MASK_PREPASS_FILE = "structure_mask_prepass.txt"
@@ -152,6 +153,68 @@ def prepass_part_name(index: int, count: int) -> str:
     return f"{PREPASS_PART_PREFIX}{index:0{max(2, len(str(count)))}d}.txt"
 
 
+def _part_entries(names: list[str], per_run: int) -> list[tuple[str, str]]:
+    """``(input, structure)`` for every structure, ``per_run`` structures to an input."""
+    runs = max(1, math.ceil(len(names) / max(1, per_run)))
+    return [(prepass_part_name(i // max(1, per_run) + 1, runs), name) for i, name in enumerate(names)]
+
+
+def _write_parts(run_dir: Path, names: list[str], entries: list[tuple[str, str]]) -> None:
+    """Write each numbered input: the shared file, then the mask scorers of its structures.
+
+    ``names`` is every structure in the order the safe names were made from, so a regrouping
+    keeps each mask's file name."""
+    for stale in prepass_parts(run_dir):
+        stale.unlink()
+    safe_names = _unique_safe_names(names)
+    grouped: dict[str, list[str]] = {}
+    for part, structure in entries:
+        grouped.setdefault(part, []).append(structure)
+    for part, structures in grouped.items():
+        lines = [f"# PregDos RTSTRUCT mask pre-pass for {', '.join(structures)}",
+                 f"includeFile = {PREPASS_FILE}"]
+        for structure in structures:
+            safe = safe_names[structure]
+            scorer = f"PregDosMask_{safe}"
+            lines += [
+                "",
+                f's:Sc/{scorer}/Quantity = "StepCount"',
+                f's:Sc/{scorer}/Component = "Patient"',
+                f'b:Sc/{scorer}/SetBinToMinusOneIfNotInRTStructure = "True"',
+                f'sv:Sc/{scorer}/OnlyIncludeIfInRTStructure = 1 "{structure}"',
+                f's:Sc/{scorer}/OutputType = "binary"',
+                f's:Sc/{scorer}/OutputFile = "structure_mask_{safe}"',
+                f's:Sc/{scorer}/IfOutputFileAlreadyExists = "Overwrite"',
+                f'sv:Sc/{scorer}/Report = 1 "Sum"',
+            ]
+        write_text_exact(run_dir / part, "\n".join(lines) + "\n")
+
+
+def group_prepass(run_dir: str | Path, per_run: int) -> int | None:
+    """Regroup a run's pre-pass to ``per_run`` structures a TOPAS run; the number of runs.
+
+    Done at submission, or when a local run starts, once it is known how much memory a run
+    may take (:func:`pregdos.executor._fit_to_memory`).  None for a run made before #175,
+    whose single input holds every scorer and is left as it is.
+    """
+    run_dir = Path(run_dir)
+    shared = run_dir / PREPASS_FILE
+    text = read_text_exact(shared)
+    listed = re.findall(PREPASS_PART_ENTRY + r"(.*?)\r?$", text, re.MULTILINE)
+    if not listed:
+        return None
+    names = list(dict.fromkeys(structure for _, structure in listed))
+    entries = _part_entries(names, per_run)
+    runs = len({part for part, _ in entries})
+    if entries == listed and all((run_dir / part).is_file() for part, _ in entries):
+        return runs
+    header = iter(f"#   {part}: {structure}" for part, structure in entries)
+    text = re.sub(PREPASS_PART_ENTRY + r".*?(?=\r?$)", lambda _m: next(header), text, flags=re.MULTILINE)
+    write_text_exact(shared, text)
+    _write_parts(run_dir, names, entries)
+    return runs
+
+
 def prepass_parts(run_dir: str | Path) -> list[Path]:
     """The per-structure pre-pass inputs of a run, in run order; empty for a run made before
     #175, whose single pre-pass input holds every scorer itself."""
@@ -206,14 +269,14 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
         "Ge/Patient/Color",
     ]
 
-    safe_names = _unique_safe_names(names)
-    parts = {prepass_part_name(i, len(names)): structure
-             for i, structure in enumerate(names, start=1)}
+    # One structure a run until it is known how much memory a run may take (group_prepass).
+    entries = _part_entries(names, 1)
     lines = [
         "# PregDos RTSTRUCT mask pre-pass: what every structure's run shares.  Not run on its",
-        "# own: each structure_mask_prepass_NN.txt includes it and adds one mask scorer (#175).",
+        "# own: each structure_mask_prepass_NN.txt includes it and adds the mask scorers of the",
+        "# structures listed against it (#175).",
         f"# Generated from {Path(reference_topas).name}",
-        *(f"#   {part}: {structure}" for part, structure in parts.items()),
+        *(f"#   {part}: {structure}" for part, structure in entries),
         "",
         VACUUM_TABLE,
         *_copy_parameters(own, parameters),
@@ -238,27 +301,9 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
         's:So/PregDosMaskDummy/BeamAngularDistribution = "None"',
         "i:So/PregDosMaskDummy/NumberOfHistoriesInRun = 1",
     ]
-    # Keep the run directory in sync with the list above when rewriting a conversion.
-    for stale in prepass_parts(run_dir):
-        stale.unlink()
     write_text_exact(run_dir / PREPASS_FILE, "\n".join(lines).rstrip() + "\n")
-
-    for part, structure in parts.items():
-        safe = safe_names[structure]
-        scorer = f"PregDosMask_{safe}"
-        write_text_exact(run_dir / part, "\n".join([
-            f"# PregDos RTSTRUCT mask pre-pass for {structure}",
-            f"includeFile = {PREPASS_FILE}",
-            "",
-            f's:Sc/{scorer}/Quantity = "StepCount"',
-            f's:Sc/{scorer}/Component = "Patient"',
-            f'b:Sc/{scorer}/SetBinToMinusOneIfNotInRTStructure = "True"',
-            f'sv:Sc/{scorer}/OnlyIncludeIfInRTStructure = 1 "{structure}"',
-            f's:Sc/{scorer}/OutputType = "binary"',
-            f's:Sc/{scorer}/OutputFile = "structure_mask_{safe}"',
-            f's:Sc/{scorer}/IfOutputFileAlreadyExists = "Overwrite"',
-            f'sv:Sc/{scorer}/Report = 1 "Sum"',
-        ]) + "\n")
+    # Rewriting a conversion drops the inputs of structures no longer wanted.
+    _write_parts(run_dir, names, entries)
     return PREPASS_FILE
 
 
@@ -412,15 +457,20 @@ def _prepass_structures(run_dir: Path) -> list[tuple[str, str]]:
 
     # A missing override part would silently suppress the overlap warning. Check the
     # original list even when the job finished successfully and metrics were cached.
-    found = []
+    listed: dict[str, list[str]] = {}
     for filename, structure in parts:
+        listed.setdefault(filename, []).append(structure)
+    found = []
+    for filename, structures in listed.items():
+        named = ", ".join(structures)
         try:
             scorers = _mask_scorers(read_text_lenient(run_dir / filename))
         except OSError as exc:
-            raise StructureMetricsError(f"missing or unreadable pre-pass input {filename} for {structure}") from exc
-        if len(scorers) != 1 or scorers[0][0] != structure:
-            raise StructureMetricsError(f"expected one mask scorer for {structure} in {filename}")
-        found.extend(scorers)
+            raise StructureMetricsError(f"missing or unreadable pre-pass input {filename} for {named}") from exc
+        if sorted(name for name, _ in scorers) != sorted(structures):
+            raise StructureMetricsError(f"expected the mask scorers of {named} in {filename}")
+        safe = dict(scorers)
+        found.extend((structure, safe[structure]) for structure in structures)
     return found
 
 
