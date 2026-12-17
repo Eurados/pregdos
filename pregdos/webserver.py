@@ -1634,7 +1634,7 @@ def run_progress_fragment(study, run_id):
         "html": render_template(
             "_run_progress.html",
             status=status, etr=etr, progress=progress,
-            backend=info.backend if info else None,
+            backend=reporting.execution_field(info) if info else None,
             submitted=info.submitted if info else None,
         ),
         "results_html": results_html,
@@ -1676,7 +1676,7 @@ def run_detail(study, run_id):
         etr=etr,
         results_html=results_html,
         files=files,
-        backend=info.backend if info else None,
+        backend=reporting.execution_field(info) if info else None,
         submitted=info.submitted if info else None,
         run_notes=info.notes if info else [],
         can_cancel=status in (executor.RUNNING, executor.QUEUED),
@@ -1769,9 +1769,13 @@ def _partition_form(selected: str | None = None) -> dict | None:
 
     Nothing on the local backend: there is no choice to make.  When ``sinfo`` cannot be read,
     a note saying where the run goes instead; when nothing on offer is usable, a note saying
-    so (the submission is then refused, see :func:`_requested_partition`).  ``selected`` is
-    preselected when on offer -- a rerun's last partition --, else ``[scheduler] partition``,
-    else SLURM's default.
+    so (the submission is then refused, see :func:`_requested_partition`).
+
+    Only real partitions are listed, by name (#172): SLURM's default is not an option of its
+    own, it is what is preselected.  The preselection is ``selected`` when on offer -- a
+    rerun's last partition --, else ``[scheduler] partition``, else SLURM's default, else the
+    first usable one.  A run that went to SLURM's default before this (``selected == ""``)
+    gets the default, now named.
     """
     if executor.select_backend() != executor.SLURM:
         return None
@@ -1781,17 +1785,14 @@ def _partition_form(selected: str | None = None) -> dict | None:
         return {"options": [], "selected": "",
                 "note": f"Partition: {configured or 'SLURM default'} (the partition list could not be read)."}
     options = []
-    if partitions.refusal("", every) is None:
-        default = partitions.default_partition(every)
-        options.append({"value": "", "disabled": False,
-                        "label": f"SLURM default ({default.name})" if default else "SLURM default"})
     for p in partitions.offered(every):
         described = p.describe()
         options.append({"value": p.name, "disabled": not p.up,
                         "label": f"{p.name} — {described}" if described else p.name})
     enabled = [o["value"] for o in options if not o["disabled"]]
-    chosen = next((v for v in (selected, configured, "") if v is not None and v in enabled),
-                  enabled[0] if enabled else "")
+    default = partitions.default_partition(every)
+    preferred = (selected, configured, default.name if default else None)
+    chosen = next((v for v in preferred if v and v in enabled), enabled[0] if enabled else "")
     note = None if enabled else "No partition this site offers is available, so the run cannot be submitted."
     return {"options": options, "selected": chosen, "note": note}
 
