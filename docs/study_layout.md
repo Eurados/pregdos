@@ -23,6 +23,8 @@ and auto-reaped after ~30 days so stale runs do not pile up.
       topas_field01.exit_code
       topas_field01_<scorer>.csv
       structure_mask_prepass.txt
+      structure_mask_prepass_<nn>.txt        (one TOPAS run each, of one or more structures)
+      structure_mask_<structure>.npz          (bit-packed; TOPAS's .bin until the metrics are read)
       structure_metrics.json
       topas_field01_LETd.dcm, topas_field01_LETt.dcm
       rtdose_field<nn>.dcm, rtdose_plan.dcm
@@ -44,8 +46,9 @@ for the head phantom's grid. Size study storage accordingly. Runs from before di
 the cube without zero padding (`topas_field1.dcm`); PregDos reads both.
 
 `<material_table>.txt` is a copy of the table chosen at upload. `dicomexport` pastes its
-contents into every generated field and into the mask pre-pass, so TOPAS does not read the file
-itself. A table that includes other files still needs those files where TOPAS runs.
+contents into every generated field. PregDos reads the table from a field to calculate
+structure masses. The mask pre-pass uses its own vacuum table. If the uploaded table includes
+other files, those files must be available where TOPAS runs.
 
 At submission, `run.json` records the material conversion table's filename and full SHA-256
 hash. Both are taken from the generated field, where `dicomexport` recorded them when it pasted

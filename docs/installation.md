@@ -14,7 +14,9 @@ SLURM is not required: if `sbatch` is unavailable, PregDos uses its local FIFO e
 
 ### Prerequisites
 
-- Linux or macOS; on Windows, use WSL2 or Docker. Gunicorn does not run natively on Windows.
+- Linux, running TOPAS locally or through SLURM: this is what PregDos is built and tested for
+  in production. macOS, and Windows through WSL2 or Docker, also run it, as a convenience
+  (Gunicorn does not run natively on Windows). See "Memory outside Linux" below.
 - Python 3.11 or newer. (On RHEL 9 the system `python3` is 3.9 — install the `python3.11`
   AppStream package and build the venv with it.)
 - A working OpenTOPAS 4.2.3+ installation (4.3.0 recommended).
@@ -28,6 +30,22 @@ topas --version
 ```
 
 If TOPAS is not on `PATH`, set `TOPAS_BIN` to the executable path before starting PregDos.
+
+### Memory outside Linux
+
+On Linux, PregDos fits each local field to the memory the machine has free, by running it on
+fewer threads (see "Fewer threads when memory is short" in [usage_webgui.md](usage_webgui.md)).
+That is all it does about memory, and outside a production Linux machine it does less:
+
+- **WSL2** is a Linux virtual machine, and PregDos sees only the memory WSL gives it: by
+  default half of the Windows machine's. A large study can still run out of it, and when it
+  does you are on your own. What helps, in order:
+  - give WSL more memory: `memory=` (and `swap=`) under `[wsl2]` in `%UserProfile%\.wslconfig`,
+    then `wsl --shutdown`;
+  - lower `[scheduler] cpus_per_task`: every thread holds its own copy of the scored grids;
+  - score fewer structures per run, and split them over several runs. Each structure a field
+    scores costs TOPAS one bit per CT voxel, about 21 MB on a 512×512×658 CT.
+- **macOS** reports no free memory PregDos can read, so fields run on every thread asked for.
 
 ### Install PregDos
 
@@ -607,11 +625,25 @@ module load topas/4.3.0
   On a single-node cluster, note that it also decides how many fields run at once: with
   `OverSubscribe=NO`, half the cores per task means two fields in parallel and a machine that
   stays responsive for the web process, which is not itself under SLURM's control.
-- **Check what the node reports before setting `memory`.** A SLURM whose `RealMemory` was
-  never configured advertises 1 MB (`scontrol show partition` shows `TRES=...,mem=1M`), and
-  then *any* `--mem` is rejected at submit as "Requested node configuration is not available"
-  — on a host with 128 GB free. Leave `memory` empty there; `DefMemPerNode=UNLIMITED` means
-  nothing is enforced anyway, so nothing is lost.
+- **Make SLURM report the node's memory correctly.** TOPAS memory grows with the CT, the
+  scored grids and the thread count, and a large study can need tens of GB. PregDos can only
+  size a job to the node if SLURM knows what the node has. Check with
+  `scontrol show node <name> | grep -E 'RealMemory|CfgTRES'`: `RealMemory` should be close to
+  the installed RAM. A SLURM whose `RealMemory` was never set advertises 1 MB
+  (`TRES=...,mem=1M`), and then *any* `--mem` is rejected at submit as "Requested node
+  configuration is not available", even on a host with 128 GB free. To fix it, run
+  `slurmd -C` on the node, copy the `RealMemory=` value it prints into that node's `NodeName=`
+  line in `slurm.conf` (leave a few GB for the OS and the web process), and run
+  `scontrol reconfigure`. Until then, leave `memory` empty: with `DefMemPerNode=UNLIMITED`
+  nothing is enforced anyway.
+- **On `SelectTypeParameters=CR_CPU_Memory` clusters, an empty `memory` ties a job's memory to
+  its CPU count** (`DefMemPerCPU` × CPUs). The structure-mask pre-pass asks for one CPU, so it
+  gets one CPU's worth of memory and is the first job to be OOM-killed (#173). On such a
+  cluster, set `memory` to what a field needs. It applies to every job, the pre-pass included.
+- **`memory` also sets how many threads a field gets.** PregDos estimates each field's memory
+  and lowers its thread count, and its `--cpus-per-task`, until the estimate fits `memory`
+  (#175). With `memory` empty, it cannot, and a field gets `cpus_per_task` threads whatever it
+  needs. See "Fewer threads when memory is short" in [usage_webgui.md](usage_webgui.md).
 - **`submit_as_user = ""`** stops PregDos dropping privileges to a `slurm` account. The default
   `"auto"` is for the shipped container, which runs as root; a site install submits as its own
   service account.

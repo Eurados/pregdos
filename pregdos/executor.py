@@ -43,9 +43,10 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
+from textwrap import dedent
 from typing import List, Optional
 
-from . import config, portable, provenance, results, structure_metrics, topas_include
+from . import config, field_memory, portable, provenance, results, structure_metrics, topas_include
 from .textio import read_text_exact, read_text_lenient, write_text_exact
 
 # Backend identifiers, also written into run.json.
@@ -196,17 +197,182 @@ def set_thread_count(path: str | os.PathLike, threads: int) -> None:
         write_text_exact(path, replacement)
 
 
+#: Kept free on the web host while a local field runs: the web process, and the structure
+#: metrics it computes when the run page is opened (about 1 GiB for a 172 M-voxel CT).
+LOCAL_MEMORY_RESERVE = 2 * field_memory.GIB
+
+
+def _fit_to_memory(run_dir: Path, topas_files: List[str], budget: Optional[int],
+                 budget_is: str) -> tuple[dict[str, int], List[str], List[str]]:
+    """Fit each input to ``budget`` bytes of memory; ``(threads, notes, errors)``.
+
+    A field gets :func:`_cpus_per_task` threads, or fewer when its estimated memory
+    (:mod:`pregdos.field_memory`) would not fit.  Each lowering is a note for the user, saying
+    what was estimated and what ``budget_is``.  The mask pre-pass stays on one thread, and masks
+    as many structures a TOPAS run as fit (:func:`_group_prepass`).  No budget, or an estimate
+    that cannot be made, leaves the CPU count and one structure a run: the estimate only ever
+    helps a run, never stops one.
+    """
+    threads: dict[str, int] = {}
+    notes: List[str] = []
+    errors: List[str] = []
+    ct_cache: dict = {}
+    for topas_file in topas_files:
+        wanted = chosen = _cpus_per_task(topas_file)
+        if Path(topas_file).name == structure_metrics.MASK_PREPASS_FILE:
+            notes += _group_prepass(run_dir, budget, budget_is)
+        elif budget is not None:
+            try:
+                memory = _field_memory(run_dir, topas_file, ct_cache)
+            except Exception as exc:  # an estimate, never a reason to fail a submission
+                notes.append(f"{topas_file}: its memory could not be estimated ({exc}), so it "
+                             f"runs on {wanted} threads.")
+            else:
+                chosen = memory.threads_within(budget, wanted)
+                if memory.at(chosen) > budget:
+                    notes.append(f"{topas_file} may run out of memory: it needs about "
+                                 f"{_gib(memory.at(chosen))} even on {chosen} thread(s), and "
+                                 f"{_gib(budget)} {budget_is}.")
+                elif chosen < wanted:
+                    notes.append(f"{topas_file} runs on {chosen} threads instead of {wanted}, to fit "
+                                 f"the memory: it needs about {_gib(memory.at(wanted))} on {wanted} and "
+                                 f"{_gib(memory.at(chosen))} on {chosen}, and {_gib(budget)} {budget_is}.")
+        try:
+            set_thread_count(run_dir / topas_file, chosen)
+            set_history_interval(run_dir / topas_file, chosen)
+        except OSError as exc:
+            errors.append(f"could not set the thread count in {topas_file}: {exc}")
+        threads[topas_file] = chosen
+    return threads, notes, errors
+
+
+def _group_prepass(run_dir: Path, budget: Optional[int], budget_is: str) -> List[str]:
+    """Group the pre-pass's structures into as few TOPAS runs as ``budget`` allows (#175).
+
+    Every run reads the CT again, so fewer runs are quicker; every structure in a run holds a
+    full-CT mask, so more of them need more memory.  Without a budget, one structure a run.
+    Notes for the user, as :func:`_fit_to_memory`'s.
+    """
+    per_run, notes = 1, []
+    if budget is not None:
+        try:
+            text = read_text_lenient(run_dir / structure_metrics.MASK_PREPASS_FILE)
+            dicom_dir = structure_metrics._resolve_topas_path(
+                run_dir, structure_metrics.parameter_value(text, "Ge/Patient/DicomDirectory"))
+            voxels = math.prod(structure_metrics._ct_series(dicom_dir).shape)
+            structures = len(structure_metrics._prepass_structures(run_dir))
+        except Exception as exc:  # an estimate, never a reason to fail a submission
+            notes.append(f"The structure mask pre-pass: its memory could not be estimated ({exc}), "
+                         f"so it masks one structure a run.")
+        else:
+            per_run = field_memory.structures_per_prepass_run(budget, voxels, structures)
+            if (need := field_memory.prepass_bytes(voxels, 1)) > budget:
+                notes.append(f"The structure mask pre-pass may run out of memory: it needs about "
+                             f"{_gib(need)} for one structure, and {_gib(budget)} {budget_is}.")
+    try:
+        structure_metrics.group_prepass(run_dir, per_run)
+    except OSError as exc:
+        notes.append(f"The structure mask pre-pass could not be regrouped ({exc}).")
+    return notes
+
+
+def _gib(n: int) -> str:
+    return f"{n / field_memory.GIB:.1f} GiB"
+
+
+def _field_memory(run_dir: Path, topas_file: str, ct_cache: dict) -> field_memory.FieldMemory:
+    """Estimate one field's memory from its input, its CT and its RTDOSE grid.
+
+    The CT is read once per run (``ct_cache``): every field shares it and its table.
+    """
+    text = read_text_lenient(run_dir / topas_file)
+    value = structure_metrics.parameter_value
+    dicom_dir = structure_metrics._resolve_topas_path(run_dir, value(text, "Ge/Patient/DicomDirectory"))
+    pasted = topas_include.material_table(text)
+    if pasted is None:
+        include = value(text, "includeFile")
+        if not include:
+            raise ValueError("no CT-number-to-material table")
+        table_source = structure_metrics._resolve_topas_path(run_dir, include)
+    else:
+        table_source = pasted
+    table = structure_metrics._schneider_table(table_source)
+    low, high = int(table.sections[0]), int(table.sections[-1])
+    key = (str(dicom_dir), low, high)
+    if key not in ct_cache:
+        series = structure_metrics._ct_series(dicom_dir)
+        ct_cache[key] = (series.shape[::-1], field_memory.ct_materials(series, low, high))
+    ct_shape, materials = ct_cache[key]
+    voxels = math.prod(ct_shape)
+    dose_grid = value(text, "Ge/Patient/CloneRTDoseGridFrom")
+    dose_shape = field_memory.dose_grid_shape(structure_metrics._resolve_topas_path(run_dir, dose_grid)) \
+        if dose_grid else (0, 0, 0)
+    scorer_bytes = sum(s.bytes for s in field_memory.scorers(text, ct_shape, dose_shape))
+    fixed = field_memory.fixed_bytes(voxels, materials, len(field_memory.structure_names(text)))
+    return field_memory.FieldMemory(fixed=fixed, scorers=scorer_bytes)
+
+
 def field_command(topas_file: str) -> str:
     """Shell command running one field and recording its exit code next to its log.
 
     ``echo $?`` captures the exit status of TOPAS itself (the redirections do not change
     it), so the sentinel distinguishes a clean finish from a crash.
+
+    The mask pre-pass is one TOPAS run per structure (#175), see :func:`_prepass_command`.
     """
     q = shlex.quote
+    if Path(topas_file).name == structure_metrics.MASK_PREPASS_FILE:
+        return _prepass_command(topas_file)
     return (
         f"{q(topas_bin())} {q(topas_file)} > {q(log_name(topas_file))} 2>&1; "
         f"echo $? > {q(exit_code_name(topas_file))}"
     )
+
+
+def _prepass_command(topas_file: str) -> str:
+    """Run the pre-pass's per-structure inputs one after another, as one job.
+
+    One log and one exit code for the whole pre-pass, as before: each part's output is
+    appended under a header line, and the first part that fails ends the job with its exit
+    code. Read the shared input's list at job start. A glob could silently skip a missing
+    override or pick up a field with a similar basename. Only a legacy input with its own
+    mask scorers can run without parts.
+    """
+    q = shlex.quote
+    topas, log = q(topas_bin()), q(log_name(topas_file))
+    shared = q(topas_file)
+    extract = q(rf"s/{structure_metrics.PREPASS_PART_ENTRY}.*/\1/p")
+    scorer = q(r"^[[:space:]]*sv:Sc/[^/]+/OnlyIncludeIfInRTStructure[[:space:]]*=")
+    # rc starts as a failure and is reset inside the group: when the log cannot be opened, the
+    # shell skips the group, and the job must not then record a pre-pass that never ran as 0.
+    return dedent(f"""\
+        rc=1
+        {{
+            rc=0
+            if ! parts=$(LC_ALL=C sed -nE {extract} {shared}); then
+                rc=1
+            elif [ -n "$parts" ]; then
+                previous=
+                for part in $parts; do
+                    # One line a structure: an input holding several is listed once for each.
+                    [ "$part" = "$previous" ] && continue
+                    previous=$part
+                    if [ ! -f "$part" ] || [ ! -s "$part" ]; then
+                        echo "Missing or empty pre-pass input: $part"
+                        rc=1
+                        break
+                    fi
+                    echo "=== PregDos pre-pass: $part ==="
+                    {topas} "$part" || {{ rc=$?; break; }}
+                done
+            elif grep -Eq {scorer} {shared}; then
+                {topas} {shared} || rc=$?
+            else
+                echo "No mask scorers or parts in" {shared}
+                rc=1
+            fi
+        }} > {log} 2>&1
+        echo $rc > {q(exit_code_name(topas_file))}""")
 
 
 def _with_prologue(script: str) -> str:
@@ -254,6 +420,9 @@ class RunInfo:
     partition: Optional[str] = None
     """The SLURM partition the fields went to, ``""`` for SLURM's default (#146).  None on the
     local backend, and for a run submitted before this was recorded."""
+    notes: List[str] = field(default_factory=list)
+    """What the user should know about how the fields were started: fewer threads than asked
+    for, to fit the memory (#175).  Shown on the run page."""
 
 
 def _write_run_metadata(run_dir: Path, info: RunInfo) -> None:
@@ -279,6 +448,7 @@ def _write_run_metadata(run_dir: Path, info: RunInfo) -> None:
         "material_table_sha256": info.material_table_sha256,
         "conversion": info.conversion.to_json() if info.conversion else None,
         "partition": info.partition,
+        "notes": info.notes,
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(run_dir), prefix=RUN_METADATA + ".", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -341,6 +511,7 @@ def read_run_metadata(run_dir: str | os.PathLike) -> Optional[RunInfo]:
         material_table_sha256=material_table_sha256 if isinstance(material_table_sha256, str) else "",
         conversion=provenance.ConversionRecord.from_json(raw.get("conversion")),
         partition=partition if isinstance(partition := raw.get("partition"), str) else None,
+        notes=[n for n in notes if isinstance(n, str)] if isinstance(notes := raw.get("notes"), list) else [],
     )
 
 
@@ -403,7 +574,8 @@ def _effective_partition(partition: Optional[str]) -> str:
     return (config.load().scheduler.partition if partition is None else partition).strip()
 
 
-def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None) -> List[str]:
+def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None,
+                 cpus: Optional[int] = None) -> List[str]:
     """Build the sbatch invocation for one field.
 
     Every ``[scheduler]`` string is optional: an unset partition, account, QoS, time limit or
@@ -412,14 +584,15 @@ def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None
     ``runuser`` prefix) must come first, and ``--wrap`` must come last.
 
     ``partition`` is the one chosen at submission (#146), ``""`` for SLURM's default; None
-    leaves it to ``[scheduler] partition``.
+    leaves it to ``[scheduler] partition``.  ``cpus`` is the thread count the field was pinned
+    to, when memory lowered it (#175); None asks for :func:`_cpus_per_task`.
     """
     sched = config.load().scheduler
     argv: List[str] = []
     argv += [
         "sbatch",
         "--export=ALL",
-        f"--cpus-per-task={_cpus_per_task(topas_file)}",
+        f"--cpus-per-task={cpus or _cpus_per_task(topas_file)}",
         f"--chdir={run_dir}",
         f"--output={run_dir}/slurm-%j.out",
         f"--job-name={_job_name(run_dir, topas_file)}",
@@ -437,11 +610,13 @@ def _sbatch_argv(run_dir: Path, topas_file: str, partition: Optional[str] = None
     return as_submit_user(argv)
 
 
-def _submit_slurm(run_dir: Path, topas_files: List[str], info: RunInfo, partition: Optional[str] = None) -> None:
+def _submit_slurm(run_dir: Path, topas_files: List[str], info: RunInfo, partition: Optional[str] = None,
+                  threads: Optional[dict[str, int]] = None) -> None:
     """One sbatch per field; the scheduler decides how many run concurrently."""
     info.partition = _effective_partition(partition)
     for topas_file in topas_files:
-        result = subprocess.run(_sbatch_argv(run_dir, topas_file, partition), capture_output=True, text=True)
+        argv = _sbatch_argv(run_dir, topas_file, partition, (threads or {}).get(topas_file))
+        result = subprocess.run(argv, capture_output=True, text=True)
         if result.returncode == 0:
             info.fields.append(FieldJob(topas_file, result.stdout.strip().split()[-1]))
         else:
@@ -496,6 +671,14 @@ def _launch_local_worker(run_dir: Path, studies_root: Path, info: RunInfo) -> No
     prevent the remaining ones from running -- and each still writes its own log and
     exit-code sentinel, so per-field status is unaffected by the sharing of one shell.
     """
+    # Fitted now, not at submission: a queued run starts when the one before it has finished,
+    # and only then is it known what the machine has free (#175).
+    budget = field_memory.available_memory()
+    if budget is not None:
+        budget = max(0, budget - LOCAL_MEMORY_RESERVE)
+    _, info.notes, errors = _fit_to_memory(run_dir, [f.topas_file for f in info.fields], budget,
+                                         "is free on this machine")
+    info.notes += errors
     script = "; ".join(field_command(f.topas_file) for f in info.fields)
     script = f"{script}; {_scheduler_argv(studies_root)}"
     # Once for the whole chained script, not once per field -- see _with_prologue.
@@ -601,10 +784,11 @@ def _submit_local(run_dir: Path, topas_files: List[str], info: RunInfo) -> None:
     refreshed = read_run_metadata(run_dir)
     if refreshed is not None:
         info.fields = refreshed.fields
+        info.notes = refreshed.notes      # from the launch, if it started now (#175)
 
 
 def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str, str]:
-    """Snapshot the one table included by PregDos's generated fields and mask pre-pass.
+    """Snapshot the CT-number-to-material table included by PregDos's generated fields.
 
     dicomexport >= 2.0 pastes the table into the field (``-S``) and records its SHA-256, so
     the identity comes from the field itself: it is what TOPAS reads, whatever has happened
@@ -632,9 +816,8 @@ def _material_table_identity(run_dir: Path, topas_files: List[str]) -> tuple[str
 def _first_field(topas_files: List[str]) -> Optional[str]:
     """The first field input among the files to submit, never the mask pre-pass.
 
-    The run's provenance is read from it.  The pre-pass is submitted first when structures are
-    scored, and it carries the pasted material table but not dicomexport's header, so reading
-    the record from it left every such run without one (#161).
+    The pre-pass is submitted first when structures are scored. It lacks dicomexport's
+    header (#161) and uses a separate vacuum table (#175).
     """
     return next((f for f in topas_files if Path(f).name != structure_metrics.MASK_PREPASS_FILE), None)
 
@@ -657,17 +840,16 @@ def submit_run(run_dir: str | os.PathLike, topas_files: List[str], partition: Op
 
     # Do this here rather than at conversion time: the thread count has to match the CPUs
     # this run is about to be given, and `cpus_per_task` can change between converting a
-    # study and submitting it.
-    for topas_file in topas_files:
-        try:
-            threads = _cpus_per_task(topas_file)
-            set_thread_count(run_dir / topas_file, threads)
-            set_history_interval(run_dir / topas_file, threads)
-        except OSError as exc:
-            info.errors.append(f"could not set the thread count in {topas_file}: {exc}")
+    # study and submitting it.  On SLURM it is also lowered to fit `[scheduler] memory` (#175);
+    # a local run is fitted to the machine when it starts, see _launch_local_worker.
+    budget = field_memory.parse_slurm_memory(config.load().scheduler.memory) if backend == SLURM else None
+    threads, notes, errors = _fit_to_memory(run_dir, topas_files, budget, "is the job's memory limit "
+                                          "([scheduler] memory)")
+    info.notes += notes
+    info.errors += errors
 
     if backend == SLURM:
-        _submit_slurm(run_dir, topas_files, info, partition)
+        _submit_slurm(run_dir, topas_files, info, partition, threads)
     else:
         _submit_local(run_dir, topas_files, info)
 
@@ -703,8 +885,13 @@ def field_status(run_dir: str | os.PathLike, topas_file: str) -> str:
 _SIGNAL_HINTS = {
     sig: hint
     for name, hint in (
-        ("SIGKILL", "the machine most likely ran out of memory"),
-        ("SIGSEGV", "usually out of memory too, when the kernel cannot back an allocation"),
+        ("SIGKILL", "out of memory, most likely: the machine's, or the job's own limit "
+                    "(on SLURM, [scheduler] memory)"),
+        # Not asserted to be memory: a corrupted TOPAS/Geant4 build segfaults the same way, and
+        # a user told "out of memory" goes looking in the wrong place (#175).
+        ("SIGSEGV", "a crash inside TOPAS/Geant4: running out of memory is one cause, a broken "
+                    "TOPAS or Geant4 installation another; the end of the log and the kernel "
+                    "log (dmesg) tell them apart"),
     )
     if (sig := getattr(signal, name, None)) is not None
 }

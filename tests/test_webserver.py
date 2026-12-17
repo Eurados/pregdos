@@ -1135,10 +1135,14 @@ def test_convert_creates_structure_mask_prepass_from_generated_topas(client, tmp
     text = (run_dir / "structure_mask_prepass.txt").read_text()
 
     assert "includeFile" not in text
-    assert text.count("# BEGIN INCLUDE_INLINE: ../material.txt sha256=") == 1
+    # One vacuum material, not the run's table: the masks are geometry (#175).
+    assert "INCLUDE_INLINE" not in text
+    assert "uv:Ge/Patient/SchneiderDensityOffset = 1 1e-25" in text
     assert 's:Ge/Patient/DicomDirectory          = "../dicom"' in text
-    assert 'b:Sc/PregDosMask_CTV/SetBinToMinusOneIfNotInRTStructure = "True"' in text
-    assert 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"' in text
+    part = (run_dir / "structure_mask_prepass_01.txt").read_text()
+    assert "includeFile = structure_mask_prepass.txt" in part
+    assert 'b:Sc/PregDosMask_CTV/SetBinToMinusOneIfNotInRTStructure = "True"' in part
+    assert 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"' in part
     assert b"structure_mask_prepass.txt" in resp.data
 
 
@@ -1157,7 +1161,8 @@ def test_rerun_creates_a_new_run_dir_and_cannot_inherit_stale_files(client, tmp_
     runs = studies.list_runs(tmp_path, "mystudy")
     assert len(runs) == 2
     second_dir = studies.run_path(tmp_path, "mystudy", runs[0])
-    assert sorted(p.name for p in second_dir.glob("*.txt")) == ["structure_mask_prepass.txt", "topas_field01.txt"]
+    assert sorted(p.name for p in second_dir.glob("*.txt")) == [
+        "structure_mask_prepass.txt", "structure_mask_prepass_01.txt", "topas_field01.txt"]
     assert b"topas_field99.txt" not in resp.data
 
 
@@ -1276,6 +1281,18 @@ def test_run_detail_shows_scaled_scorer_results(client, tmp_path):
     assert "under validation" not in body
     assert "Planned fractions unavailable" in body
     assert "spotWeight × fractions" not in body
+
+
+def test_run_detail_says_when_a_field_got_fewer_threads(client, tmp_path):
+    """The note from the memory estimate stays on the run page, not only in a flash (#175)."""
+    run_id, run_dir = _completed_run(tmp_path)
+    meta = json.loads((run_dir / "run.json").read_text())
+    meta["notes"] = ["topas_field01.txt runs on 3 threads instead of 12, to fit the memory"]
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "runs on 3 threads instead of 12, to fit the memory" in body
 
 
 def test_run_detail_scales_results_to_planned_fraction_count(client, tmp_path):
@@ -1523,6 +1540,10 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     run_id, run_dir = _completed_run(tmp_path, "alpha")
     (run_dir / "topas_field01.log").write_text("old log")
     (run_dir / rtdose.bundle_name(run_dir)).write_bytes(b"PK old bundle")
+    # Masks of either form: TOPAS's own, and PregDos's compact one (#175).
+    for mask in ("structure_mask_CTV.bin", "structure_mask_CTV.binheader", "structure_mask_Fetus.npz"):
+        (run_dir / mask).write_bytes(b"old mask")
+    (run_dir / "structure_mask_prepass_01.txt").write_text("# input, kept\n")
     submit = mocker.patch(
         "pregdos.webserver.executor.submit_run",
         return_value=executor.RunInfo(
@@ -1540,6 +1561,8 @@ def test_rerun_clears_outputs_and_submits_same_inputs(client, tmp_path, mocker, 
     assert not (run_dir / "topas_field01_neutron_BrainStem.csv").exists()
     assert not (run_dir / "topas_field01.log").exists()
     assert not (run_dir / rtdose.bundle_name(run_dir)).exists()
+    assert not list(run_dir.glob("structure_mask_*.bin*")) and not list(run_dir.glob("*.npz"))
+    assert (run_dir / "structure_mask_prepass_01.txt").exists()
 
 
 def test_rerun_refused_when_a_recorded_fields_input_is_missing(client, tmp_path, mocker):
@@ -2272,6 +2295,36 @@ def test_full_run_archive_zips_every_file(client, tmp_path):
         assert f"{run_id}/run.json" in names
         assert f"{run_id}/sub/nested.txt" in names
         assert zf.read(f"{run_id}/sub/nested.txt") == b"deep"
+
+
+def test_archive_keeps_each_mask_complete_during_compaction(client, tmp_path):
+    """Compact both masks after the ZIP has started sending the first raw one."""
+    run_id, run = _completed_run(tmp_path)
+    (run / structure_metrics.PREPASS_FILE).write_text("# shared\n")
+    for name in ("A", "B"):
+        (run / f"structure_mask_{name}.bin").write_bytes(b"\0" * 32)
+        (run / f"structure_mask_{name}.binheader").write_bytes(b"header")
+    (run / "structure_mask_B.tmp.npz").write_bytes(b"unfinished")
+    (run / "structure_metrics.json.tmp").write_bytes(b"unfinished")
+
+    resp = client.get(f"/studies/alpha/{run_id}/archive", buffered=False)
+    blocks = []
+    compacted = False
+    for block in resp.response:
+        blocks.append(block)
+        if not compacted and b"structure_mask_A.bin" in block:
+            with structure_metrics.metrics_lock(run):
+                for name in ("A", "B"):
+                    structure_metrics._read_mask(run, name, (1, 2, 2))
+            compacted = True
+
+    assert compacted
+    with zipfile.ZipFile(io.BytesIO(b"".join(blocks))) as zf:
+        assert zf.testzip() is None
+        assert zf.read(f"{run_id}/structure_mask_A.bin") == b"\0" * 32
+        assert zf.read(f"{run_id}/structure_mask_A.binheader") == b"header"
+        assert zf.read(f"{run_id}/structure_mask_B.npz") == (run / "structure_mask_B.npz").read_bytes()
+        assert all(".tmp" not in name and "structure_mask_B.bin" not in name for name in zf.namelist())
 
 
 def test_full_run_archive_missing_run_redirects(client, tmp_path):
@@ -3490,13 +3543,15 @@ def test_the_local_backend_shows_no_partition(client, tmp_path):
     assert 'name="partition"' not in body and "Partition" not in body
 
 
-def test_slurm_offers_its_partitions_with_slurms_default_first(client, tmp_path, monkeypatch, mocker):
+def test_slurm_offers_its_partitions_by_name_with_its_default_preselected(client, tmp_path, monkeypatch, mocker):
+    """#172: SLURM's default is the partition shown first, by its name, not an option of its own."""
     _slurm(monkeypatch, mocker)
     run_id, _ = _converted_run(tmp_path)
 
     body = client.get(f"/studies/alpha/{run_id}").data.decode()
 
-    assert '<option value="" selected>SLURM default (debug)</option>' in body
+    assert '<option value="debug" selected>debug — 28 CPUs, ' in body
+    assert 'value=""' not in body and "SLURM default" not in body
     assert '<option value="long">long — 64 CPUs, 500 GB, max 7-00:00:00</option>' in body
     assert '<option value="broken" disabled>broken — 8 CPUs, 16 GB, max 2:00:00, down</option>' in body
 
@@ -3559,6 +3614,20 @@ def test_rerun_preselects_the_partition_the_run_went_to(client, tmp_path, monkey
     assert '<option value="long" selected>' in body
 
 
+def test_rerun_of_a_run_sent_to_slurms_default_preselects_it_by_name(client, tmp_path, monkeypatch, mocker,
+                                                                     write_config):
+    """Runs submitted before #172 recorded "" for SLURM's default; the rerun names it."""
+    write_config('[scheduler]\npartition = "long"\n')
+    _slurm(monkeypatch, mocker)
+    run_id, run_dir = _completed_run(tmp_path)
+    info = json.loads((run_dir / "run.json").read_text())
+    (run_dir / "run.json").write_text(json.dumps({**info, "backend": "slurm", "partition": ""}))
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert '<option value="long" selected>' in body      # the site's choice comes before SLURM's
+
+
 def test_rerun_can_go_to_another_partition(client, tmp_path, monkeypatch, mocker):
     _slurm(monkeypatch, mocker)
     run_id, run_dir = _completed_run(tmp_path)
@@ -3613,3 +3682,57 @@ def test_a_down_default_is_not_offered_and_a_rerun_to_it_is_refused(client, tmp_
     assert "Cannot rerun: SLURM&#39;s default partition &#39;clinical&#39; is down" in resp.data.decode()
     submit.assert_not_called()
     assert (run_dir / "topas_field01.exit_code").exists()
+
+
+@pytest.mark.parametrize("backend, partition, shown", [
+    ("slurm", "clinical", "SLURM, partition clinical"),
+    ("slurm", "", "SLURM, default partition"),
+    ("slurm", None, "SLURM"),               # submitted before the partition was recorded
+    ("local", None, "local"),
+])
+def test_the_run_page_says_where_the_run_executed_as_the_reports_do(client, tmp_path, backend, partition, shown):
+    """#172: the page and its live updates, worded as the reports' "Executed on"."""
+    run_id, run_dir = _completed_run(tmp_path)
+    meta = json.loads((run_dir / "run.json").read_text())
+    meta["backend"] = backend
+    if partition is not None:
+        meta["partition"] = partition
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    page = client.get(f"/studies/alpha/{run_id}").data.decode()
+    fragment = client.get(f"/studies/alpha/{run_id}/progress").get_json()["html"]
+
+    for html in (page, fragment):
+        assert f"<strong>Backend:</strong> {shown}\n" in html
+
+
+def test_the_progress_fragment_carries_the_notes_of_a_run_started_since_the_page_loaded(client, tmp_path):
+    """A queued local run gets its notes when it starts: the polled block has to show them (#175)."""
+    run_id, run_dir = _completed_run(tmp_path)
+    meta = json.loads((run_dir / "run.json").read_text())
+    meta["notes"] = ["topas_field01.txt runs on 3 threads instead of 12, to fit the memory"]
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    html = client.get(f"/studies/alpha/{run_id}/progress").get_json()["html"]
+
+    assert "runs on 3 threads instead of 12, to fit the memory" in html
+
+
+def test_run_detail_lists_the_files_as_they_are_after_the_metrics(client, tmp_path, monkeypatch):
+    """Computing the metrics the first time replaces TOPAS's .bin masks with .npz ones (#175):
+    the page links to the files that exist once it has, not to the ones it deleted."""
+    run_id, run_dir = _completed_run(tmp_path)
+    (run_dir / "structure_mask_CTV.bin").write_bytes(b"\0" * 8)
+    render = webserver._render_results
+
+    def compacting(run_dir, *args):
+        (run_dir / "structure_mask_CTV.bin").unlink()
+        (run_dir / "structure_mask_CTV.npz").write_bytes(b"npz")
+        return render(run_dir, *args)
+
+    monkeypatch.setattr(webserver, "_render_results", compacting)
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "structure_mask_CTV.npz" in body
+    assert "structure_mask_CTV.bin" not in body

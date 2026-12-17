@@ -6,6 +6,18 @@ cheap TOPAS pre-pass that writes a native-CT-grid mask for each scored RT struct
 then combines that mask with the CT Hounsfield units and the HU-to-material table
 from the generated TOPAS input.
 
+The pre-pass is one or more TOPAS runs (#175): ``structure_mask_prepass.txt`` holds what they
+share, and each ``structure_mask_prepass_NN.txt`` includes it and adds the mask scorers of some
+structures.  A full-CT scorer costs 16 bytes a voxel while it runs (master and worker copies
+of a double each), and all of them were held at once in a single run: 35 structures of a
+512x512x658 CT need about 90 GB.  A conversion writes one structure a run; at submission, or
+when a local run starts, :func:`group_prepass` puts as many in a run as the memory allows.
+
+The metrics are computed in the web request that first needs them, so they keep memory down
+too: the CT is converted to densities a slice at a time and kept as ``float32``, and each
+mask is a boolean read once from TOPAS's ``float64`` file, which is then replaced by a
+bit-packed one (``structure_mask_<structure>.npz``).  About 6 bytes a voxel, where it was 50.
+
 The mass comes from the CT numbers alone.  Where a material override (#126) lies inside a
 scored structure, TOPAS uses the override's material there and the mass does not know it.
 The pre-pass therefore also masks each overridden structure, and the metrics record how much
@@ -18,9 +30,11 @@ from __future__ import annotations
 import json
 import math
 import re
+import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import numpy as np
 import pydicom
@@ -31,6 +45,32 @@ from .textio import read_text_exact, read_text_lenient, write_text_exact
 
 MASK_PREPASS_FILE = "structure_mask_prepass.txt"
 PREPASS_FILE = MASK_PREPASS_FILE
+#: One TOPAS input per structure, each including :data:`PREPASS_FILE` (#175).
+PREPASS_PART_PREFIX = "structure_mask_prepass_"
+# Shared with the executor's sed command (POSIX ERE). Only the numbered filename
+# is passed to the shell. Everything after the colon is the DICOM structure name.
+PREPASS_PART_ENTRY = rf"^#   ({PREPASS_PART_PREFIX}[0-9]+[.]txt): "
+
+#: The whole CT as one material: vacuum, the composition and density of ``G4_Galactic``.
+#: Structure membership is geometry -- the RTSTRUCT contours against the CT voxels -- and does
+#: not depend on materials; the masks come out identical to those made with the run's table.
+#: What the table did cost is one material per distinct HU value (2809 for a head CT), each
+#: with its physics tables: 3.7 GB and most of a minute per run, before any mask (#175).
+#: TOPAS clamps every HU outside the table to its ends, so a one-value table covers any CT.
+VACUUM_TABLE = """\
+# The whole CT as ONE material, vacuum (G4_Galactic: hydrogen at 1e-25 g/cm3).  The masks
+# depend only on geometry; the run's own HU table is in the field inputs (#175).
+s:Ge/Patient/ImagingToMaterialConverter = "Schneider"
+dv:Ge/Patient/DensityCorrection = 1 1.0 g/cm3
+iv:Ge/Patient/SchneiderHounsfieldUnitSections = 2 -1000 -999
+uv:Ge/Patient/SchneiderDensityOffset = 1 1e-25
+uv:Ge/Patient/SchneiderDensityFactor = 1 0.
+uv:Ge/Patient/SchneiderDensityFactorOffset = 1 0.
+sv:Ge/Patient/SchneiderElements = 1 "Hydrogen"
+iv:Ge/Patient/SchneiderHUToMaterialSections = 2 -1000 -999
+uv:Ge/Patient/SchneiderMaterialsWeight1 = 1 1.0
+iv:Gr/Color/PatientTissue1 = 3 63 63 63
+"""
 METRICS_FILE = "structure_metrics.json"
 MEV_PER_G_TO_GY = 1.602176634e-10
 
@@ -109,13 +149,87 @@ def _unique_safe_names(names: Iterable[str]) -> dict[str, str]:
     return out
 
 
+def prepass_part_name(index: int, count: int) -> str:
+    """``structure_mask_prepass_NN.txt``: zero-padded, so a plain sort is the run order."""
+    return f"{PREPASS_PART_PREFIX}{index:0{max(2, len(str(count)))}d}.txt"
+
+
+def _part_entries(names: list[str], per_run: int) -> list[tuple[str, str]]:
+    """``(input, structure)`` for every structure, ``per_run`` structures to an input."""
+    runs = max(1, math.ceil(len(names) / max(1, per_run)))
+    return [(prepass_part_name(i // max(1, per_run) + 1, runs), name) for i, name in enumerate(names)]
+
+
+def _write_parts(run_dir: Path, names: list[str], entries: list[tuple[str, str]]) -> None:
+    """Write each numbered input: the shared file, then the mask scorers of its structures.
+
+    ``names`` is every structure in the order the safe names were made from, so a regrouping
+    keeps each mask's file name."""
+    for stale in prepass_parts(run_dir):
+        stale.unlink()
+    safe_names = _unique_safe_names(names)
+    grouped: dict[str, list[str]] = {}
+    for part, structure in entries:
+        grouped.setdefault(part, []).append(structure)
+    for part, structures in grouped.items():
+        lines = [f"# PregDos RTSTRUCT mask pre-pass for {', '.join(structures)}",
+                 f"includeFile = {PREPASS_FILE}"]
+        for structure in structures:
+            safe = safe_names[structure]
+            scorer = f"PregDosMask_{safe}"
+            lines += [
+                "",
+                f's:Sc/{scorer}/Quantity = "StepCount"',
+                f's:Sc/{scorer}/Component = "Patient"',
+                f'b:Sc/{scorer}/SetBinToMinusOneIfNotInRTStructure = "True"',
+                f'sv:Sc/{scorer}/OnlyIncludeIfInRTStructure = 1 "{structure}"',
+                f's:Sc/{scorer}/OutputType = "binary"',
+                f's:Sc/{scorer}/OutputFile = "structure_mask_{safe}"',
+                f's:Sc/{scorer}/IfOutputFileAlreadyExists = "Overwrite"',
+                f'sv:Sc/{scorer}/Report = 1 "Sum"',
+            ]
+        write_text_exact(run_dir / part, "\n".join(lines) + "\n")
+
+
+def group_prepass(run_dir: str | Path, per_run: int) -> int | None:
+    """Regroup a run's pre-pass to ``per_run`` structures a TOPAS run; the number of runs.
+
+    Done at submission, or when a local run starts, once it is known how much memory a run
+    may take (:func:`pregdos.executor._fit_to_memory`).  None for a run made before #175,
+    whose single input holds every scorer and is left as it is.
+    """
+    run_dir = Path(run_dir)
+    shared = run_dir / PREPASS_FILE
+    text = read_text_exact(shared)
+    listed = re.findall(PREPASS_PART_ENTRY + r"(.*?)\r?$", text, re.MULTILINE)
+    if not listed:
+        return None
+    names = list(dict.fromkeys(structure for _, structure in listed))
+    entries = _part_entries(names, per_run)
+    runs = len({part for part, _ in entries})
+    if entries == listed and all((run_dir / part).is_file() for part, _ in entries):
+        return runs
+    header = iter(f"#   {part}: {structure}" for part, structure in entries)
+    text = re.sub(PREPASS_PART_ENTRY + r".*?(?=\r?$)", lambda _m: next(header), text, flags=re.MULTILINE)
+    write_text_exact(shared, text)
+    _write_parts(run_dir, names, entries)
+    return runs
+
+
+def prepass_parts(run_dir: str | Path) -> list[Path]:
+    """The per-structure pre-pass inputs of a run, in run order; empty for a run made before
+    #175, whose single pre-pass input holds every scorer itself."""
+    return sorted(p for p in Path(run_dir).glob(f"{PREPASS_PART_PREFIX}*.txt")
+                  if p.stem.removeprefix(PREPASS_PART_PREFIX).isdigit())
+
+
 def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, structures: Iterable[str],
                         overridden: Iterable[str] = ()) -> str | None:
-    """Write the TOPAS structure mask pre-pass input.
+    """Write the TOPAS structure mask pre-pass: the shared input and one input per structure.
 
-    Returns the pre-pass filename when at least one structure was requested, otherwise None.
-    ``overridden`` structures are masked too, but only alongside scored ones: their masks
-    serve only to find where an override lies inside a scored structure.
+    Returns the shared input's filename when at least one structure was requested, otherwise
+    None.  ``overridden`` structures are masked too, but only alongside scored ones: their
+    masks serve only to find where an override lies inside a scored structure.
     """
     scored = {s for s in structures if s}
     if not scored:
@@ -123,19 +237,12 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
     names = sorted(scored | {s for s in overridden if s})
 
     run_dir = Path(run_dir)
-    source = read_text_lenient(reference_topas)
-    # The material table, pasted by dicomexport >= 2.0, is copied as a whole and exactly
-    # once: TOPAS stops on a parameter defined twice in one file.  Parameters are then read
-    # from the rest of the file only, so a line inside the table -- an `includeFile` of its
-    # own, say -- is never copied a second time.  The other pasted files (materials for
-    # overrides, free TOPAS code) are left out: the masks need the geometry and the table,
-    # and free code could add sources or scorers to a pass that must stay cheap.
-    # Read byte-exact for the copy: a table pasted with CRLF keeps them, and with them the
-    # SHA-256 dicomexport recorded for it (#166).
-    table = topas_include.material_table(read_text_exact(reference_topas))
-    own = topas_include.without_inline_includes(source)
+    # Parameters are copied from the field's own text, so the pre-pass voxelises the same
+    # DICOM with the same geometry.  The pasted files -- the material table above all, and
+    # materials for overrides or free TOPAS code -- are left out: the table is replaced by
+    # VACUUM_TABLE, and free code could add sources or scorers to a pass that must stay cheap.
+    own = topas_include.without_inline_includes(read_text_lenient(reference_topas))
     parameters = [
-        "includeFile",          # dicomexport 1.x named the table instead of pasting it
         "Rt/Plan/IsoCenterX",
         "Rt/Plan/IsoCenterY",
         "Rt/Plan/IsoCenterZ",
@@ -163,11 +270,16 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
         "Ge/Patient/Color",
     ]
 
+    # One structure a run until it is known how much memory a run may take (group_prepass).
+    entries = _part_entries(names, 1)
     lines = [
-        "# PregDos RTSTRUCT mask pre-pass",
+        "# PregDos RTSTRUCT mask pre-pass: what every structure's run shares.  Not run on its",
+        "# own: each structure_mask_prepass_NN.txt includes it and adds the mask scorers of the",
+        "# structures listed against it (#175).",
         f"# Generated from {Path(reference_topas).name}",
+        *(f"#   {part}: {structure}" for part, structure in entries),
         "",
-        *([table.block.rstrip("\n"), ""] if table else []),
+        VACUUM_TABLE,
         *_copy_parameters(own, parameters),
         "",
         'i:Ts/NumberOfThreads = 1',
@@ -189,23 +301,10 @@ def write_prepass_input(run_dir: str | Path, reference_topas: str | Path, struct
         "d:So/PregDosMaskDummy/BeamPositionCutoffY = 1 mm",
         's:So/PregDosMaskDummy/BeamAngularDistribution = "None"',
         "i:So/PregDosMaskDummy/NumberOfHistoriesInRun = 1",
-        "",
     ]
-    for structure, safe in _unique_safe_names(names).items():
-        scorer = f"PregDosMask_{safe}"
-        lines += [
-            f's:Sc/{scorer}/Quantity = "StepCount"',
-            f's:Sc/{scorer}/Component = "Patient"',
-            f'b:Sc/{scorer}/SetBinToMinusOneIfNotInRTStructure = "True"',
-            f'sv:Sc/{scorer}/OnlyIncludeIfInRTStructure = 1 "{structure}"',
-            f's:Sc/{scorer}/OutputType = "binary"',
-            f's:Sc/{scorer}/OutputFile = "structure_mask_{safe}"',
-            f's:Sc/{scorer}/IfOutputFileAlreadyExists = "Overwrite"',
-            f'sv:Sc/{scorer}/Report = 1 "Sum"',
-            "",
-        ]
-
     write_text_exact(run_dir / PREPASS_FILE, "\n".join(lines).rstrip() + "\n")
+    # Rewriting a conversion drops the inputs of structures no longer wanted.
+    _write_parts(run_dir, names, entries)
     return PREPASS_FILE
 
 
@@ -214,7 +313,7 @@ def write_mask_prepass(reference_topas: str | Path, structures: Iterable[str],
     """Compatibility wrapper used by the web route.
 
     ``reference_topas`` is one generated field input inside the run directory.  The pre-pass
-    lands next to it and reuses its DICOM and HU-table paths.
+    lands next to it and reuses its DICOM geometry.
     """
     reference = Path(reference_topas)
     return write_prepass_input(reference.parent, reference, structures, overridden)
@@ -234,50 +333,92 @@ def _run_overrides(run_dir: Path) -> list[tuple[str, str]]:
 
 
 @dataclass(slots=True)
+class CTSeries:
+    """The CT slices in patient order, their pixels not yet read."""
+
+    paths: list[Path]
+    shape: tuple[int, int, int]
+    voxel_volume_cm3: float
+
+    def hu_slices(self) -> Iterator[np.ndarray]:
+        """Each slice's CT numbers, read one file at a time."""
+        for path in self.paths:
+            ds = pydicom.dcmread(path)
+            slope = float(getattr(ds, "RescaleSlope", 1.0))
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+            hu = ds.pixel_array.astype(np.float64) * slope + intercept
+            if hu.shape != self.shape[1:]:
+                raise StructureMetricsError(
+                    f"CT slice {path.name} is {hu.shape[0]}x{hu.shape[1]}, "
+                    f"the others {self.shape[1]}x{self.shape[2]}")
+            yield hu
+
+
+@dataclass(slots=True)
 class CTData:
-    hu: np.ndarray
+    densities: np.ndarray
+    """Mass density in g/cm³ per CT voxel, ``float32``, indexed (slice, row, column)."""
     voxel_volume_cm3: float
     dicom_directory: Path
 
 
-def _load_ct(dicom_dir: Path) -> CTData:
+def _ct_series(dicom_dir: Path) -> CTSeries:
+    """The CT slices of ``dicom_dir``, sorted along the slice normal, from their headers."""
     slices = []
-    for path in sorted(dicom_dir.glob("*.dcm")):
+    # Intake and TOPAS select slices by modality, including .DCM and extensionless
+    # files. Counting only some slices also undersizes the field and pre-pass budgets.
+    for path in sorted(dicom_dir.glob("*")):
+        if not path.is_file():
+            continue
         try:
-            ds = pydicom.dcmread(path)
+            ds = pydicom.dcmread(path, stop_before_pixels=True)
         except Exception:
             continue
         if getattr(ds, "Modality", None) == "CT":
-            slices.append(ds)
+            slices.append((path, ds))
     if not slices:
         raise StructureMetricsError(f"no CT slices found in {dicom_dir}")
 
-    row_dir = np.asarray(slices[0].ImageOrientationPatient[:3], dtype=float)
-    col_dir = np.asarray(slices[0].ImageOrientationPatient[3:], dtype=float)
+    first = slices[0][1]
+    row_dir = np.asarray(first.ImageOrientationPatient[:3], dtype=float)
+    col_dir = np.asarray(first.ImageOrientationPatient[3:], dtype=float)
     normal = np.cross(row_dir, col_dir)
-    slices.sort(key=lambda ds: float(np.dot(np.asarray(ds.ImagePositionPatient, dtype=float), normal)))
 
-    arrays = []
-    for ds in slices:
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-        arrays.append(ds.pixel_array.astype(np.float64) * slope + intercept)
-    hu = np.stack(arrays, axis=0)
+    def position(ds) -> float:
+        return float(np.dot(np.asarray(ds.ImagePositionPatient, dtype=float), normal))
 
-    row_spacing = float(slices[0].PixelSpacing[0])
-    col_spacing = float(slices[0].PixelSpacing[1])
-    positions = [float(np.dot(np.asarray(ds.ImagePositionPatient, dtype=float), normal)) for ds in slices]
+    slices.sort(key=lambda item: position(item[1]))
+    positions = [position(ds) for _, ds in slices]
     if len(positions) > 1:
         slice_spacing = float(np.median(np.diff(positions)))
     else:
-        slice_spacing = float(getattr(slices[0], "SliceThickness", 1.0))
-    voxel_volume_cm3 = abs(row_spacing * col_spacing * slice_spacing) / 1000.0
-    return CTData(hu=hu, voxel_volume_cm3=voxel_volume_cm3, dicom_directory=dicom_dir)
+        slice_spacing = float(getattr(first, "SliceThickness", 1.0))
+    row_spacing = float(first.PixelSpacing[0])
+    col_spacing = float(first.PixelSpacing[1])
+    return CTSeries(
+        paths=[path for path, _ in slices],
+        shape=(len(slices), int(first.Rows), int(first.Columns)),
+        voxel_volume_cm3=abs(row_spacing * col_spacing * slice_spacing) / 1000.0,
+    )
 
 
-def _density_from_hu(hu: np.ndarray, material_table: topas_include.InlineInclude | Path) -> np.ndarray:
-    """Mass density per voxel, from the table pasted into the pre-pass or, for a run
-    converted by dicomexport 1.x, the file its ``includeFile`` names.
+def _load_ct(dicom_dir: Path, table: ct_table.SchneiderTable) -> CTData:
+    """The CT as mass densities, converted a slice at a time.
+
+    Only the densities are kept, as ``float32``: 4 bytes a voxel, where holding the CT
+    numbers and the lookup's temporaries for the whole volume took about 50 (#175).
+    """
+    series = _ct_series(dicom_dir)
+    densities = np.empty(series.shape, dtype=np.float32)
+    for index, hu in enumerate(series.hu_slices()):
+        densities[index] = table.density(hu)
+    return CTData(densities=densities, voxel_volume_cm3=series.voxel_volume_cm3,
+                  dicom_directory=dicom_dir)
+
+
+def _schneider_table(material_table: topas_include.InlineInclude | Path) -> ct_table.SchneiderTable:
+    """The table pasted into a field input or, for a run converted by dicomexport 1.x, the
+    file its ``includeFile`` names, checked.
 
     The table is checked as TOPAS would read it (:mod:`pregdos.ct_table`, #131): the correction
     vector starts at the table's own ``MinImagingValue``, not at a guess.  A table TOPAS would
@@ -290,7 +431,7 @@ def _density_from_hu(hu: np.ndarray, material_table: topas_include.InlineInclude
         text = read_text_lenient(material_table)
         name = str(material_table)
     try:
-        return ct_table.parse(text).density(hu)
+        return ct_table.parse(text)
     except ct_table.TableError as e:
         raise StructureMetricsError(f"CT-number-to-material table {name}: {e}") from e
 
@@ -303,10 +444,43 @@ def _resolve_topas_path(run_dir: Path, value: str | None) -> Path:
 
 
 def _prepass_structures(run_dir: Path) -> list[tuple[str, str]]:
+    """``(structure, safe name)`` of every mask the pre-pass writes, in run order.
+
+    The scorers are in the per-structure parts (#175), or, for a run made before them, in the
+    single pre-pass input itself.
+    """
     prepass = run_dir / PREPASS_FILE
     if not prepass.is_file():
         return []
     text = read_text_lenient(prepass)
+    parts = re.findall(PREPASS_PART_ENTRY + r"(.*)$", text, re.MULTILINE)
+    if not parts:
+        scorers = _mask_scorers(text, legacy=True)
+        if not scorers:
+            raise StructureMetricsError(f"no mask scorers or parts in {PREPASS_FILE}")
+        return scorers
+
+    # A missing override part would silently suppress the overlap warning. Check the
+    # original list even when the job finished successfully and metrics were cached.
+    listed: dict[str, list[str]] = {}
+    for filename, structure in parts:
+        listed.setdefault(filename, []).append(structure)
+    found = []
+    for filename, structures in listed.items():
+        named = ", ".join(structures)
+        try:
+            scorers = _mask_scorers(read_text_lenient(run_dir / filename))
+        except OSError as exc:
+            raise StructureMetricsError(f"missing or unreadable pre-pass input {filename} for {named}") from exc
+        if sorted(name for name, _ in scorers) != sorted(structures):
+            raise StructureMetricsError(f"expected the mask scorers of {named} in {filename}")
+        safe = dict(scorers)
+        found.extend((structure, safe[structure]) for structure in structures)
+    return found
+
+
+def _mask_scorers(text: str, *, legacy: bool = False) -> list[tuple[str, str]]:
+    """Read each mask scorer's structure and output name from a TOPAS input."""
     scorers: dict[str, dict[str, str]] = {}
     pattern = re.compile(
         r'^\s*\w+:Sc/(?P<scorer>[^/]+)/(?P<param>OnlyIncludeIfInRTStructure|OutputFile)\s*=\s*(?P<value>.+?)\s*$',
@@ -331,7 +505,7 @@ def _prepass_structures(run_dir: Path) -> list[tuple[str, str]]:
         for entry in scorers.values()
         if "name" in entry and "safe" in entry
     ]
-    if found:
+    if found or not legacy:
         return found
     for match in re.finditer(r'OnlyIncludeIfInRTStructure\s*=\s*\d+\s*"(?P<name>[^"]+)"', text):
         name = match.group("name")
@@ -339,22 +513,42 @@ def _prepass_structures(run_dir: Path) -> list[tuple[str, str]]:
     return found
 
 
+def _run_material_table(run_dir: Path, prepass_text: str):
+    """``(pasted, table)``: the HU-to-material table the run's fields use, for densities.
+
+    Read from a field input, since the pre-pass carries a vacuum table of its own (#175).  A
+    run made before that has no other table in its pre-pass than the fields', so the pre-pass
+    is the fallback when no field input is left to read.  ``pasted`` is the table pasted by
+    dicomexport >= 2.0, else None and ``table`` is the file dicomexport 1.x's ``includeFile``
+    names.
+    """
+    fields = results.field_inputs(run_dir)
+    sources = [read_text_lenient(fields[min(fields)])] if fields else []
+    for text in [*sources, prepass_text]:
+        if (pasted := topas_include.material_table(text)) is not None:
+            return pasted, pasted
+        if (value := parameter_value(text, "includeFile")) and value.strip() != PREPASS_FILE:
+            return None, _resolve_topas_path(run_dir, value)
+    raise StructureMetricsError("no CT-number-to-material table in the run's field inputs")
+
+
 def compute_metrics(run_dir: str | Path) -> dict:
-    """Compute and write ``structure_metrics.json`` from pre-pass binary masks."""
+    """Compute and write ``structure_metrics.json`` from the pre-pass masks."""
     run_dir = Path(run_dir)
     prepass = run_dir / PREPASS_FILE
     if not prepass.is_file():
         raise StructureMetricsError(f"{PREPASS_FILE} not found")
     text = read_text_lenient(prepass)
+    structures = _prepass_structures(run_dir)
+    _require_masks(run_dir, structures)
     dicom_dir = _resolve_topas_path(run_dir, parameter_value(text, "Ge/Patient/DicomDirectory"))
-    pasted = topas_include.material_table(text)
-    material_table = pasted or _resolve_topas_path(run_dir, parameter_value(text, "includeFile"))
-    ct = _load_ct(dicom_dir)
-    densities = _density_from_hu(ct.hu, material_table)
+    pasted, material_table = _run_material_table(run_dir, text)
+    ct = _load_ct(dicom_dir, _schneider_table(material_table))
+    densities = ct.densities
 
-    patient_voxels = int(ct.hu.size)
+    patient_voxels = int(densities.size)
     patient_volume = patient_voxels * ct.voxel_volume_cm3
-    patient_mass = float(densities.sum() * ct.voxel_volume_cm3)
+    patient_mass = float(densities.sum(dtype=np.float64) * ct.voxel_volume_cm3)
 
     payload = {
         "source": "TOPAS SetBinToMinusOneIfNotInRTStructure pre-pass",
@@ -362,7 +556,7 @@ def compute_metrics(run_dir: str | Path) -> dict:
         "dicom_directory": str(dicom_dir),
         "material_table": pasted.path if pasted else str(material_table),
         "material_table_sha256": pasted.sha256 if pasted else "",
-        "ct_shape_zyx": list(ct.hu.shape),
+        "ct_shape_zyx": list(densities.shape),
         "voxel_volume_cm3": ct.voxel_volume_cm3,
         "patient": {
             "voxel_count": patient_voxels,
@@ -373,37 +567,28 @@ def compute_metrics(run_dir: str | Path) -> dict:
         "structures": {},
     }
 
-    def read_mask(safe: str) -> np.ndarray | None:
-        mask_path = run_dir / f"structure_mask_{safe}.bin"
-        if not mask_path.is_file() or mask_path.stat().st_size == 0:
-            return None
-        mask_raw = np.fromfile(mask_path, dtype="<f8")
-        if mask_raw.size != ct.hu.size:
-            raise StructureMetricsError(f"{mask_path.name} has {mask_raw.size} bins, expected {ct.hu.size}")
-        return mask_raw.reshape(ct.hu.shape) >= 0
-
     # Where overrides overlap, TOPAS uses the first one given, which is the header's order.  So
     # each override's mask is reduced to the voxels it actually decides: an enclosing water
     # override listed after a steel implant does not claim the implant's voxels (Codex review
     # of #132).  The masks are kept for the whole loop, as booleans (one byte a voxel).
-    masked = dict(_prepass_structures(run_dir))
+    masked = dict(structures)
     override_masks = []
     claimed = None
     for roi, material in _run_overrides(run_dir):
-        if roi not in masked or (mask := read_mask(masked[roi])) is None:
-            continue
+        if roi not in masked:
+            raise StructureMetricsError(f"no pre-pass mask listed for material override {roi}")
+        mask = _read_mask(run_dir, masked[roi], densities.shape)
         override_masks.append((roi, material, mask if claimed is None else mask & ~claimed))
         claimed = mask.copy() if claimed is None else claimed | mask
 
-    for structure, safe in _prepass_structures(run_dir):
-        mask = read_mask(safe)
-        if mask is None:
-            continue
-        voxels = int(mask.sum())
+    for structure, safe in structures:
+        mask = _read_mask(run_dir, safe, densities.shape)
+        voxels = int(np.count_nonzero(mask))
         volume = voxels * ct.voxel_volume_cm3
-        mass = float(densities[mask].sum() * ct.voxel_volume_cm3) if voxels else 0.0
+        # where= sums in place: indexing with the mask would copy the structure's densities.
+        mass = float(np.sum(densities, where=mask, dtype=np.float64) * ct.voxel_volume_cm3) if voxels else 0.0
         payload["structures"][structure] = {
-            "mask_file": f"structure_mask_{safe}.bin",
+            "mask_file": mask_file(safe),
             "voxel_count": voxels,
             "volume_cm3": volume,
             "mass_g": mass,
@@ -415,6 +600,101 @@ def compute_metrics(run_dir: str | Path) -> dict:
 
     _write_metrics(run_dir, payload)
     return payload
+
+
+def mask_file(safe: str) -> str:
+    """The structure mask as PregDos keeps it: one bit a CT voxel (#175)."""
+    return f"structure_mask_{safe}.npz"
+
+
+def _topas_mask_file(safe: str) -> str:
+    """The mask as the pre-pass writes it: one ``float64`` a CT voxel, -1 outside."""
+    return f"structure_mask_{safe}.bin"
+
+
+def _require_masks(run_dir: Path, structures: list[tuple[str, str]]) -> None:
+    """Fail before loading the CT if any expected mask is absent or empty."""
+    missing = []
+    for name, safe in structures:
+        # Compaction publishes the .npz before removing the .bin. Check in this
+        # order so a cache check concurrent with compaction sees at least one.
+        for filename in (_topas_mask_file(safe), mask_file(safe)):
+            try:
+                if (run_dir / filename).stat().st_size:
+                    break
+            except FileNotFoundError:
+                continue
+        else:
+            missing.append(f"{name} ({_topas_mask_file(safe)})")
+    if missing:
+        raise StructureMetricsError("missing or empty masks for " + ", ".join(missing)
+                                    + ". Re-run the structure mask pre-pass to restore them.")
+
+
+def _read_mask(run_dir: Path, safe: str, shape: tuple[int, ...]) -> np.ndarray:
+    """Read one required mask. A missing override would hide its overlap warnings.
+
+    The first read compacts TOPAS's file: a structure's membership is one bit a voxel, and
+    TOPAS writes it as a ``float64``, 1.4 GB for a 512x512x658 CT.  The compact file is
+    written whole before TOPAS's is removed, so a crash in between leaves one of the two to
+    read, never neither -- deleting the masks outright once lost a structure's metrics.
+    """
+    compact = run_dir / mask_file(safe)
+    topas = run_dir / _topas_mask_file(safe)
+    if compact.is_file():
+        mask = _load_compact_mask(compact, shape)
+    elif topas.is_file() and topas.stat().st_size:
+        mask = _mask_from_topas(topas, shape)
+        _save_compact_mask(compact, mask)
+    else:
+        raise StructureMetricsError(f"missing or empty mask {topas.name} and no {compact.name}. "
+                                    "Re-run the structure mask pre-pass.")
+    topas.unlink(missing_ok=True)
+    topas.with_suffix(".binheader").unlink(missing_ok=True)
+    return mask
+
+
+#: ``float64`` values read at a time when compacting a TOPAS mask: 64 MiB.
+_TOPAS_MASK_CHUNK = 1 << 23
+
+
+def _mask_from_topas(path: Path, shape: tuple[int, ...]) -> np.ndarray:
+    """Membership from the sign of each TOPAS bin, read in chunks rather than whole."""
+    count = math.prod(shape)
+    size = path.stat().st_size
+    if size != 8 * count:
+        raise StructureMetricsError(f"{path.name} has {size // 8} bins, expected {count}")
+    mask = np.empty(count, dtype=bool)
+    with path.open("rb") as stream:
+        for start in range(0, count, _TOPAS_MASK_CHUNK):
+            expected = min(_TOPAS_MASK_CHUNK, count - start)
+            values = np.fromfile(stream, dtype="<f8", count=expected)
+            if values.size != expected:
+                raise StructureMetricsError(f"{path.name} ended early at bin {start + values.size}, expected {count}")
+            np.greater_equal(values, 0, out=mask[start:start + expected])
+    return mask.reshape(shape)
+
+
+def _save_compact_mask(path: Path, mask: np.ndarray) -> None:
+    """Write ``bits`` (``np.packbits`` of the C-ordered mask) and ``shape``, atomically."""
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    with tmp.open("wb") as stream:
+        np.savez_compressed(stream, bits=np.packbits(mask, axis=None),
+                            shape=np.asarray(mask.shape, dtype=np.int64))
+    tmp.replace(path)
+
+
+def _load_compact_mask(path: Path, shape: tuple[int, ...]) -> np.ndarray:
+    count = math.prod(shape)
+    try:
+        with np.load(path) as stored:
+            stored_shape = tuple(int(n) for n in stored["shape"])
+            bits = stored["bits"]
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        raise StructureMetricsError(f"{path.name} is unreadable: {e}") from e
+    if stored_shape != tuple(shape) or bits.size != (count + 7) // 8:
+        raise StructureMetricsError(f"{path.name} is a {stored_shape} mask, the CT is {tuple(shape)}")
+    return np.unpackbits(bits, count=count).view(bool).reshape(shape)
 
 
 def _override_overlaps(mask: np.ndarray, override_masks, voxel_volume_cm3: float) -> list[dict]:
@@ -442,18 +722,6 @@ def _write_metrics(run_dir: Path, payload: dict) -> None:
     tmp.replace(target)
 
 
-def _missing_structures(run_dir: Path, metrics: dict) -> list[str]:
-    """Structures the pre-pass scored that ``metrics`` does not cover."""
-    have = metrics.get("structures") or {}
-    return [name for name, _ in _prepass_structures(run_dir) if name not in have]
-
-
-def _masks_present(run_dir: Path) -> bool:
-    """Whether any pre-pass mask is still on disk to recompute from."""
-    return any((run_dir / f"structure_mask_{safe}.bin").is_file()
-               for _, safe in _prepass_structures(run_dir))
-
-
 def load_metrics(run_dir: str | Path) -> dict | None:
     path = Path(run_dir) / METRICS_FILE
     if not path.is_file():
@@ -467,29 +735,38 @@ def load_metrics(run_dir: str | Path) -> dict | None:
 def _usable_cache(run_dir: Path) -> tuple[dict, list[str]] | None:
     """A cached result good enough to serve, or None when it should be recomputed.
 
-    A result missing structures must not be cached for the life of the run: the masks may
-    simply not have been readable when it ran.  Recompute while they are still there; once
-    they are gone, say what is missing rather than pretending.
+    A partial cache may lack an override and its overlap warnings. Rebuild it only
+    with all the masks present. Complete metrics remain usable after archival.
     """
     metrics = load_metrics(run_dir)
     if not metrics:
         return None
-    missing = _missing_structures(run_dir, metrics)
-    if not missing:
+    structures = _prepass_structures(run_dir)
+    have = metrics.get("structures") or {}
+    if all(name in have for name, _ in structures):
         return metrics, []
-    if not _masks_present(run_dir):
-        return metrics, [
-            "structure metrics are missing for " + ", ".join(missing)
-            + "; re-run the structure mask pre-pass to restore them"
-        ]
+    _require_masks(run_dir, structures)
     return None
+
+
+@contextmanager
+def metrics_lock(run_dir: Path) -> Iterator[None]:
+    """Serialize compaction with other computations and the archive's file listing."""
+    # The pre-pass input stays in place. Windows locking requires write access.
+    with (run_dir / PREPASS_FILE).open("r+") as lock, portable.exclusive_lock(lock):
+        yield
 
 
 def ensure_metrics(run_dir: str | Path) -> tuple[dict | None, list[str]]:
     """Return cached metrics, or compute them if the pre-pass has completed."""
     run_dir = Path(run_dir)
-    if cached := _usable_cache(run_dir):
-        return cached
+    try:
+        if cached := _usable_cache(run_dir):
+            return cached
+    except OSError:
+        return None, [f"{PREPASS_FILE} is unreadable"]
+    except StructureMetricsError as exc:
+        return None, [str(exc)]
     prepass_exit = run_dir / "structure_mask_prepass.exit_code"
     if not prepass_exit.is_file():
         return None, []
@@ -505,13 +782,8 @@ def ensure_metrics(run_dir: str | Path) -> tuple[dict | None, list[str]]:
     # one overwrites the faster one's complete result with a partial one -- built by reading
     # masks the winner had already discarded.  That is exactly how one structure's metrics
     # went missing while the other survived.
-    #
-    # The pre-pass input doubles as the lock file: it is guaranteed to exist by the time we
-    # get here, and locking it adds no stray file to the directory the user browses.
     try:
-        # Opened read-write, not read-only: the Windows lock (msvcrt) needs write access, and
-        # this handle is only ever used as the lock -- the pre-pass contents are read elsewhere.
-        with (run_dir / PREPASS_FILE).open("r+") as lock, portable.exclusive_lock(lock):
+        with metrics_lock(run_dir):
             if cached := _usable_cache(run_dir):   # the winner may have just written it
                 return cached
             return compute_metrics(run_dir), []

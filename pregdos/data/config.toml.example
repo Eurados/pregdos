@@ -82,8 +82,14 @@
 ## site's default partition limit is short, set this or fields are killed mid-run.
 # walltime = ""
 
-## sbatch --mem, e.g. "16G".  A study too large for the node dies as a bare SIGSEGV, so a
-## limit that fails the job cleanly at submit is friendlier than one that does not.
+## sbatch --mem, e.g. "16G", for every job, the structure-mask pre-pass included.  Leave it
+## empty until SLURM reports the node's memory correctly (RealMemory in slurm.conf): until
+## then, any --mem is rejected at submit.  On CR_CPU_Memory or CR_Core_Memory clusters, do set
+## it: empty ties a job's memory to its CPU count, and the one-CPU pre-pass is then the first
+## job to be OOM-killed (#173).
+## It also decides how many threads a field gets: PregDos lowers a field's thread count, and
+## its --cpus-per-task, until the field's estimated memory fits (#175).  Empty, or "0" (all of
+## a node's memory): no fitting.
 # memory = ""
 
 ## sbatch --cpus-per-task.  0 means "as many CPUs as the machine running the web process

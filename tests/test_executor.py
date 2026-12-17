@@ -1,12 +1,14 @@
 """Tests for the SLURM / local execution backends (issue #43)."""
 
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
-from pregdos import executor, portable
+from pregdos import executor, field_memory, portable, structure_metrics
 
 
 @pytest.fixture
@@ -21,6 +23,8 @@ def run_dir(tmp_path):
 def _clear_env(monkeypatch):
     monkeypatch.delenv("PREGDOS_EXECUTOR", raising=False)
     monkeypatch.delenv("TOPAS_BIN", raising=False)
+    # What this machine has free must not decide a test's thread counts (#175).
+    monkeypatch.setattr(executor.field_memory, "available_memory", lambda: None)
 
 
 # --- backend selection ---
@@ -103,8 +107,7 @@ def test_submission_records_what_the_run_was_converted_with(run_dir, monkeypatch
 
 
 def test_the_record_comes_from_a_field_even_when_the_mask_prepass_is_submitted_first(run_dir, monkeypatch, mocker):
-    """The pre-pass has the pasted table but no dicomexport header: reading the record from it
-    left every run that scores a structure without one (#161)."""
+    """Reading the pre-pass instead of a field lost dicomexport's header (#161)."""
     from tests.test_provenance import FIELD
 
     (run_dir / "structure_mask_prepass.txt").write_text("# PregDos RTSTRUCT mask pre-pass\n")
@@ -643,10 +646,19 @@ def test_field_failure_decodes_the_exit_code(tmp_path, code, expected):
 
 
 def test_field_failure_explains_the_two_out_of_memory_deaths(tmp_path):
-    """SIGKILL and SIGSEGV both mean "too big for this machine", which the bare code hides."""
+    """SIGKILL and SIGSEGV can both mean "too big for this machine", which the bare code hides."""
     for code in ("137", "139"):
         (tmp_path / "topas_field01.exit_code").write_text(code + "\n")
         assert "memory" in executor.field_failure(tmp_path, "topas_field01.txt")
+
+
+def test_a_segfault_is_not_asserted_to_be_memory(tmp_path):
+    """A corrupted TOPAS/Geant4 build segfaults too; "out of memory" sent a user looking in the
+    wrong place (#175)."""
+    (tmp_path / "topas_field01.exit_code").write_text("139\n")
+    reason = executor.field_failure(tmp_path, "topas_field01.txt")
+    assert "usually out of memory" not in reason
+    assert "installation" in reason
 
 
 def test_field_failure_is_none_for_success_and_for_an_unfinished_field(tmp_path):
@@ -1009,3 +1021,238 @@ def test_a_run_from_before_the_partition_was_recorded_reads_as_none(tmp_path):
 
     read = executor.read_run_metadata(tmp_path)
     assert read is not None and read.partition is None
+
+
+# --- #175: the mask pre-pass runs one structure per TOPAS run ---------------------------------
+
+_FAKE_TOPAS = """#!/bin/sh
+echo "fake topas $1"
+case "$1" in *_02.txt) exit "${FAIL_CODE:-0}" ;; esac
+exit 0
+"""
+
+
+def _run_prepass(tmp_path, monkeypatch, count, fail_code=0, missing=(), extras=(), per_run=1):
+    fake = tmp_path / "bin" / "topas"
+    fake.parent.mkdir()
+    fake.write_text(_FAKE_TOPAS)
+    fake.chmod(0o755)
+    monkeypatch.setenv("TOPAS_BIN", str(fake))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    if count:
+        field = run_dir / "topas_field01.txt"
+        field.write_text("# field\n")
+        structure_metrics.write_mask_prepass(field, [f"ROI {i}" for i in range(count)])
+        structure_metrics.group_prepass(run_dir, per_run)
+        for i in missing:
+            (run_dir / structure_metrics.prepass_part_name(i, count)).unlink()
+    else:
+        (run_dir / "structure_mask_prepass.txt").write_text(
+            'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"\n')
+    for extra in extras:
+        (run_dir / extra).write_text("# unrelated input\n")
+    env = {**os.environ, "FAIL_CODE": str(fail_code)}
+    subprocess.run(["sh", "-c", executor.field_command("structure_mask_prepass.txt")],
+                   cwd=run_dir, check=True, env=env)
+    return (run_dir / "structure_mask_prepass.log").read_text(), \
+        (run_dir / "structure_mask_prepass.exit_code").read_text().strip()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_the_prepass_runs_each_part_in_turn_into_one_log(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 3, extras=[
+        "structure_mask_prepass_01_field01.txt", "structure_mask_prepass_04.txt"])
+
+    assert code == "0"
+    runs = [line for line in log.splitlines() if line.startswith("fake topas")]
+    assert runs == [f"fake topas structure_mask_prepass_0{i}.txt" for i in (1, 2, 3)]
+    assert "fake topas structure_mask_prepass.txt" not in log      # shared input never run alone
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_the_prepass_stops_at_the_first_failing_part_with_its_code(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 3, fail_code=139)
+
+    assert code == "139"
+    assert "structure_mask_prepass_03.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+@pytest.mark.parametrize("missing", [(2,), (1, 2, 3)])
+def test_missing_parts_fail_instead_of_skipping_a_structure_or_running_the_shared_input(tmp_path, monkeypatch, missing):
+    log, code = _run_prepass(tmp_path, monkeypatch, 3, missing=missing)
+
+    assert code == "1"
+    assert f"Missing or empty pre-pass input: structure_mask_prepass_{missing[0]:02d}.txt" in log
+    assert "fake topas structure_mask_prepass.txt" not in log
+    assert "fake topas structure_mask_prepass_03.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_a_prepass_made_before_the_parts_runs_as_one_input(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 0, extras=["structure_mask_prepass_01_field01.txt"])
+
+    assert code == "0"
+    assert "fake topas structure_mask_prepass.txt" in log
+    assert "_field01.txt" not in log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_a_prepass_whose_log_cannot_be_opened_is_not_recorded_as_done(tmp_path, monkeypatch):
+    """The shell skips the whole group then: no TOPAS ran, so no mask exists to read."""
+    monkeypatch.setenv("TOPAS_BIN", "/bin/false")
+    field = tmp_path / "topas_field01.txt"
+    field.write_text("# field\n")
+    structure_metrics.write_mask_prepass(field, ["CTV"])
+    (tmp_path / "structure_mask_prepass.log").mkdir()
+
+    subprocess.run(["sh", "-c", executor.field_command("structure_mask_prepass.txt")],
+                   cwd=tmp_path, check=True, capture_output=True)
+
+    assert (tmp_path / "structure_mask_prepass.exit_code").read_text().strip() == "1"
+
+
+# ---------------------------------------------------------------------------
+# Fewer threads to fit the memory (#81, #175)
+# ---------------------------------------------------------------------------
+
+#: 4 GiB shared, 1 GiB a scorer copy: at() is about 1.1 * (4 + (t + 1)) GiB.
+_MEMORY = field_memory.FieldMemory(fixed=4 * field_memory.GIB, scorers=field_memory.GIB)
+
+
+def test_slurm_fields_get_the_threads_and_cpus_that_fit_the_job_memory(run_dir, monkeypatch, mocker, write_config):
+    (run_dir / "topas_field01.txt").write_text(DICOMEXPORT_SETUP)
+    monkeypatch.setattr(executor, "_field_memory", lambda *_: _MEMORY)
+    budget = _MEMORY.at(6)
+
+    argv = _sbatch_argv_with(f'[scheduler]\ncpus_per_task = 16\nmemory = "{-(-budget // field_memory.MIB)}M"\n',
+                             run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=6" in argv
+    assert "NumberOfThreads                     = 6\n" in (run_dir / "topas_field01.txt").read_text()
+    info = executor.read_run_metadata(run_dir)
+    assert len(info.notes) == 1
+    assert "6 threads instead of 16" in info.notes[0] and "[scheduler] memory" in info.notes[0]
+
+
+def test_without_a_job_memory_slurm_threads_are_not_estimated(run_dir, monkeypatch, mocker, write_config):
+    """A site whose nodes report no memory must not send --mem (#173), and nothing else is known."""
+    estimate = mocker.patch.object(executor, "_field_memory")
+
+    argv = _sbatch_argv_with("[scheduler]\ncpus_per_task = 16\n", run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=16" in argv and not any(a.startswith("--mem") for a in argv)
+    estimate.assert_not_called()
+
+
+def test_a_field_that_fits_nowhere_runs_on_one_thread_with_a_warning(run_dir, monkeypatch, mocker, write_config):
+    monkeypatch.setattr(executor, "_field_memory", lambda *_: _MEMORY)
+
+    argv = _sbatch_argv_with('[scheduler]\ncpus_per_task = 16\nmemory = "2G"\n',
+                             run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=1" in argv
+    assert "may run out of memory" in executor.read_run_metadata(run_dir).notes[0]
+
+
+def test_an_estimate_that_fails_never_stops_a_submission(run_dir, monkeypatch, mocker, write_config):
+    def broken(*_):
+        raise ValueError("no CT-number-to-material table")
+    monkeypatch.setattr(executor, "_field_memory", broken)
+
+    argv = _sbatch_argv_with('[scheduler]\ncpus_per_task = 16\nmemory = "8G"\n',
+                             run_dir, monkeypatch, mocker, write_config)
+
+    assert "--cpus-per-task=16" in argv
+    assert "could not be estimated (no CT-number-to-material table)" in executor.read_run_metadata(run_dir).notes[0]
+
+
+def test_the_prepass_is_never_estimated(run_dir, monkeypatch, mocker, write_config):
+    (run_dir / "structure_mask_prepass.txt").write_text(DICOMEXPORT_SETUP)
+    estimate = mocker.patch.object(executor, "_field_memory")
+
+    _sbatch_argv_with('[scheduler]\nmemory = "8G"\n', run_dir, monkeypatch, mocker, write_config,
+                      topas_file="structure_mask_prepass.txt")
+
+    estimate.assert_not_called()
+
+
+def test_a_local_run_is_fitted_to_the_free_memory_when_it_starts(run_dir, monkeypatch, mocker, write_config):
+    """Not at submission: a queued run starts after the one before it, and only then is it
+    known what is free."""
+    write_config("[scheduler]\ncpus_per_task = 12\n")
+    monkeypatch.setenv("PREGDOS_EXECUTOR", "local")
+    (run_dir / "topas_field01.txt").write_text(DICOMEXPORT_SETUP)
+    monkeypatch.setattr(executor, "_field_memory", lambda *_: _MEMORY)
+    monkeypatch.setattr(executor.field_memory, "available_memory",
+                        lambda: _MEMORY.at(3) + executor.LOCAL_MEMORY_RESERVE)
+    mocker.patch("pregdos.executor.subprocess.Popen", return_value=mocker.Mock(pid=4242))
+
+    executor.submit_run(run_dir, ["topas_field01.txt"])
+
+    assert "NumberOfThreads                     = 3\n" in (run_dir / "topas_field01.txt").read_text()
+    notes = executor.read_run_metadata(run_dir).notes
+    assert len(notes) == 1 and "3 threads instead of 12" in notes[0] and "free on this machine" in notes[0]
+
+
+def test_run_metadata_keeps_the_notes(tmp_path):
+    info = executor.RunInfo(backend=executor.LOCAL, submitted="now",
+                            fields=[executor.FieldJob("topas_field01.txt", "1")], notes=["fewer threads"])
+    executor._write_run_metadata(tmp_path, info)
+
+    assert executor.read_run_metadata(tmp_path).notes == ["fewer threads"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_an_input_holding_several_structures_runs_once(tmp_path, monkeypatch):
+    log, code = _run_prepass(tmp_path, monkeypatch, 5, per_run=2)
+
+    assert code == "0"
+    runs = [line for line in log.splitlines() if line.startswith("fake topas")]
+    assert runs == [f"fake topas structure_mask_prepass_0{i}.txt" for i in (1, 2, 3)]
+
+
+def test_slurm_groups_the_prepass_to_fit_the_job_memory(tmp_path, monkeypatch, mocker, write_config):
+    from types import SimpleNamespace
+    field = tmp_path / "topas_field01.txt"
+    field.write_text('s:Ge/Patient/DicomDirectory = "../dicom"\n')
+    structure_metrics.write_mask_prepass(field, ["A", "B", "C", "D", "E"])
+    voxels = 10_000_000
+    monkeypatch.setattr(structure_metrics, "_ct_series", lambda _d: SimpleNamespace(shape=(100, 100, 1000)))
+    budget = field_memory.prepass_bytes(voxels, 2)
+
+    argv = _sbatch_argv_with(f'[scheduler]\nmemory = "{-(-budget // field_memory.MIB)}M"\n', tmp_path,
+                             monkeypatch, mocker, write_config, topas_file="structure_mask_prepass.txt")
+
+    assert "--cpus-per-task=1" in argv
+    parts = structure_metrics.prepass_parts(tmp_path)
+    assert [p.read_text().count("/Quantity = ") for p in parts] == [2, 2, 1]
+
+
+def test_without_a_budget_the_prepass_masks_one_structure_a_run(tmp_path, monkeypatch, mocker, write_config):
+    """A run regrouped for a larger budget before goes back to one structure a run."""
+    field = tmp_path / "topas_field01.txt"
+    field.write_text('s:Ge/Patient/DicomDirectory = "../dicom"\n')
+    structure_metrics.write_mask_prepass(field, ["A", "B", "C"])
+    structure_metrics.group_prepass(tmp_path, 3)
+
+    _sbatch_argv_with("[scheduler]\n", tmp_path, monkeypatch, mocker, write_config,
+                      topas_file="structure_mask_prepass.txt")
+
+    assert len(structure_metrics.prepass_parts(tmp_path)) == 3
+
+
+def test_a_prepass_that_does_not_fit_on_one_structure_warns(tmp_path, monkeypatch, mocker, write_config):
+    from types import SimpleNamespace
+    field = tmp_path / "topas_field01.txt"
+    field.write_text('s:Ge/Patient/DicomDirectory = "../dicom"\n')
+    structure_metrics.write_mask_prepass(field, ["A", "B"])
+    monkeypatch.setattr(structure_metrics, "_ct_series", lambda _d: SimpleNamespace(shape=(658, 512, 512)))
+
+    _sbatch_argv_with('[scheduler]\nmemory = "2G"\n', tmp_path, monkeypatch, mocker, write_config,
+                      topas_file="structure_mask_prepass.txt")
+
+    notes = executor.read_run_metadata(tmp_path).notes
+    assert len(notes) == 1 and "pre-pass may run out of memory" in notes[0]
+    assert len(structure_metrics.prepass_parts(tmp_path)) == 2

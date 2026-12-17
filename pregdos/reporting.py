@@ -435,8 +435,11 @@ def _conversion_fields(record: ConversionRecord | None) -> dict[str, str]:
     }
 
 
-def _execution_field(info: executor.RunInfo | None) -> str:
-    """Where the run's fields ran: ``local``, or SLURM and its partition (#146)."""
+def execution_field(info: executor.RunInfo | None) -> str:
+    """Where the run's fields ran: ``local``, or SLURM and its partition (#146).
+
+    The reports' "Executed on" and the run page's backend (#172), so the two say the same.
+    """
     if info is None:
         return "unavailable"
     if info.backend != executor.SLURM:
@@ -458,7 +461,7 @@ def report_provenance(run_dir: Path) -> dict[str, str]:
         "topas": versions.topas_version(),
         "geant4": versions.geant4_version(),
         "material_table": _material_table_field(info),
-        "execution": _execution_field(info),
+        "execution": execution_field(info),
         **_conversion_fields(record),
     }
 

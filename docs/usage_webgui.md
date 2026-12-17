@@ -196,15 +196,44 @@ When you submit the run, PregDos selects an executor:
 - `local` when `PREGDOS_EXECUTOR=local`, or when `auto` does not find SLURM.
 
 On SLURM, a **Partition** dropdown sits next to the submit button. It lists the partitions
-`sinfo` shows, each with its CPUs and memory per node and its time limit. Partitions that are
-down are greyed out. **SLURM default** sends the run to SLURM's own default partition, which the
-option names. The site's `[scheduler] partition` is preselected when set, and
-`[scheduler] partitions` can narrow the list. If `sinfo` cannot be read, the page says where
-the run goes instead. On the local backend there is no dropdown.
+`sinfo` shows, by name, each with its CPUs and memory per node and its time limit. Partitions
+that are down are greyed out. The preselected partition is the one the run last went to (for a
+rerun), else the site's `[scheduler] partition`, else SLURM's own default partition, so the run
+always names the partition it goes to. `[scheduler] partitions` can narrow the list. If `sinfo`
+cannot be read, the page says where the run goes instead. On the local backend there is no
+dropdown.
 
 The run detail page shows the status and progress for each field. Local runs are processed by
-a FIFO scheduler. SLURM runs record the submitted job IDs and the partition, which the CSV and
-PDF reports show under **Executed on**.
+a FIFO scheduler. SLURM runs record the submitted job IDs and the partition. The run page
+shows the partition next to the backend, and the CSV and PDF reports show it under
+**Executed on**, in the same words.
+
+### Fewer threads when memory is short
+
+TOPAS keeps a copy of every scored grid for each thread, plus one more. A field on many
+threads can therefore need several times the memory of the same field on one. Before a field
+starts, PregDos estimates its memory from the CT, the materials TOPAS will make from it, the
+structures it scores or overrides, and the scored grids, and lowers the thread count until the estimate fits:
+
+- on the local backend, what the machine has free when the run starts, less 2 GiB for the web
+  process;
+- on SLURM, `[scheduler] memory`. When `memory` is empty, or `0` (all of a node's memory),
+  PregDos does not know the job's limit and leaves the thread count alone.
+
+Each lowering is shown on the run page, with the estimate. For the head phantom with dose and
+LETd scored, on a machine with 6.5 GiB free: "topas_field01.txt runs on 5 threads instead of
+12, to fit the memory: it needs about 9.0 GiB on 12 and 6.2 GiB on 5, and 6.5 GiB is free on
+this machine". On SLURM the job then also asks for that many CPUs. The
+thread count is never raised, and a run is never refused: a field that does not fit even on
+one thread runs on one, with a warning that it may run out of memory. Fewer threads make a
+field slower, not less accurate.
+
+The structure-mask pre-pass is fitted to the same memory the other way round: it always runs
+on one thread, and masks as many structures in one TOPAS run as fit, one when the memory is
+not known. Fewer runs are quicker, since each reads the CT again.
+
+The estimate is calibrated on OpenTOPAS 4.3.0 with PregDos's default physics, and adds 10 %.
+The details are in `pregdos/field_memory.py`.
 
 Every field writes:
 

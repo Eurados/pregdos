@@ -19,7 +19,9 @@ import re
 import pydicom
 
 import argparse
+from contextlib import ExitStack, nullcontext
 import datetime
+from functools import partial
 import logging
 import time
 import zipfile
@@ -1634,8 +1636,10 @@ def run_progress_fragment(study, run_id):
         "html": render_template(
             "_run_progress.html",
             status=status, etr=etr, progress=progress,
-            backend=info.backend if info else None,
+            backend=reporting.execution_field(info) if info else None,
             submitted=info.submitted if info else None,
+            # A queued local run gets its notes only when it starts (#175).
+            run_notes=info.notes if info else [],
         ),
         "results_html": results_html,
     })
@@ -1655,13 +1659,15 @@ def run_detail(study, run_id):
         return redirect(url_for("list_studies"))
     executor.start_next_local_run(studies_root())
 
-    # Dot-files are PregDos's own bookkeeping (the RTDOSE export lock), not results.
-    files = [{"name": p.name, "size": p.stat().st_size} for p in sorted(run_dir.iterdir())
-             if p.is_file() and not p.name.startswith(".")]
     info, status, etr, progress = _live_state(run_dir)
     results_html, warnings = _render_results(run_dir, study, run_id, status)
     for w in warnings:
         flash(f"Could not read scorer output: {w}")
+    # Listed after the results: computing the structure metrics the first time turns TOPAS's
+    # .bin masks into compact .npz ones (#175), and the page should link to what is there now.
+    # Dot-files are PregDos's own bookkeeping (the RTDOSE export lock), not results.
+    files = [{"name": p.name, "size": p.stat().st_size} for p in sorted(run_dir.iterdir())
+             if p.is_file() and not p.name.startswith(".")]
 
     can_rerun = status in (executor.COMPLETED, executor.FAILED, executor.CANCELED)
     can_submit = status == NOT_SUBMITTED and bool(_run_input_files(run_dir))
@@ -1676,8 +1682,9 @@ def run_detail(study, run_id):
         etr=etr,
         results_html=results_html,
         files=files,
-        backend=info.backend if info else None,
+        backend=reporting.execution_field(info) if info else None,
         submitted=info.submitted if info else None,
+        run_notes=info.notes if info else [],
         can_cancel=status in (executor.RUNNING, executor.QUEUED),
         can_rerun=can_rerun,
         can_submit=can_submit,
@@ -1759,7 +1766,7 @@ def _clear_run_outputs(run_dir: Path) -> None:
             or path.name == rtdose.bundle_name(run_dir)
         ):
             path.unlink(missing_ok=True)
-        elif path.name.startswith("structure_mask_") and path.suffix in (".bin", ".binheader"):
+        elif path.name.startswith("structure_mask_") and path.suffix in (".bin", ".binheader", ".npz"):
             path.unlink(missing_ok=True)
 
 
@@ -1768,9 +1775,13 @@ def _partition_form(selected: str | None = None) -> dict | None:
 
     Nothing on the local backend: there is no choice to make.  When ``sinfo`` cannot be read,
     a note saying where the run goes instead; when nothing on offer is usable, a note saying
-    so (the submission is then refused, see :func:`_requested_partition`).  ``selected`` is
-    preselected when on offer -- a rerun's last partition --, else ``[scheduler] partition``,
-    else SLURM's default.
+    so (the submission is then refused, see :func:`_requested_partition`).
+
+    Only real partitions are listed, by name (#172): SLURM's default is not an option of its
+    own, it is what is preselected.  The preselection is ``selected`` when on offer -- a
+    rerun's last partition --, else ``[scheduler] partition``, else SLURM's default, else the
+    first usable one.  A run that went to SLURM's default before this (``selected == ""``)
+    gets the default, now named.
     """
     if executor.select_backend() != executor.SLURM:
         return None
@@ -1780,17 +1791,14 @@ def _partition_form(selected: str | None = None) -> dict | None:
         return {"options": [], "selected": "",
                 "note": f"Partition: {configured or 'SLURM default'} (the partition list could not be read)."}
     options = []
-    if partitions.refusal("", every) is None:
-        default = partitions.default_partition(every)
-        options.append({"value": "", "disabled": False,
-                        "label": f"SLURM default ({default.name})" if default else "SLURM default"})
     for p in partitions.offered(every):
         described = p.describe()
         options.append({"value": p.name, "disabled": not p.up,
                         "label": f"{p.name} — {described}" if described else p.name})
     enabled = [o["value"] for o in options if not o["disabled"]]
-    chosen = next((v for v in (selected, configured, "") if v is not None and v in enabled),
-                  enabled[0] if enabled else "")
+    default = partitions.default_partition(every)
+    preferred = (selected, configured, default.name if default else None)
+    chosen = next((v for v in preferred if v and v in enabled), enabled[0] if enabled else "")
     note = None if enabled else "No partition this site offers is available, so the run cannot be submitted."
     return {"options": options, "selected": chosen, "note": note}
 
@@ -1869,6 +1877,8 @@ def _submit_topas_files(study_name: str, run_id: str, run_dir: Path, out_files: 
             )
         else:
             flash(f"Queued {len(info.fields)} field(s) for local FIFO execution.")
+    for note in info.notes:
+        flash(note)
     for e in info.errors:
         flash(f"Error: {e}")
     return redirect(url_for("list_jobs"))
@@ -2109,6 +2119,37 @@ class _ZipStream:
         return chunk
 
 
+def _archive_members(files: list[Path]):
+    """Yield each archive path and its byte stream, keeping each mask complete.
+
+    The first results request can compact a mask after we list the run. Open the
+    raw file and its header together before emitting either ZIP entry. On Linux
+    both handles remain readable after unlink. If compaction won the race, its
+    atomic rename guarantees that the compact file is already available.
+    """
+    listed = set(files)
+    for path in files:
+        if not path.name.startswith("structure_mask_") or path.suffix not in (".bin", ".binheader"):
+            yield path, _served_bytes(path)
+            continue
+
+        compact = path.with_suffix(".npz")
+        if compact in listed or (path.suffix == ".binheader" and path.with_suffix(".bin") in listed):
+            continue
+        header = path.with_suffix(".binheader")
+        pair = [path, header] if header != path and header in listed else [path]
+        with ExitStack() as stack:
+            try:
+                opened = [(p, stack.enter_context(p.open("rb"))) for p in pair]
+            except FileNotFoundError:
+                if not compact.is_file():
+                    raise
+                yield compact, _served_bytes(compact)
+            else:
+                for member, source in opened:
+                    yield member, iter(partial(source.read, 1 << 20), b"")
+
+
 @app.route("/studies/<study>/<run_id>/archive")
 def download_full_run(study, run_id):
     """Stream the entire run directory as a ZIP, for archival before the run is reaped.
@@ -2123,7 +2164,13 @@ def download_full_run(study, run_id):
         flash("Run directory not found.")
         return redirect(url_for("list_studies"))
 
-    files = sorted(p for p in run_dir.rglob("*") if p.is_file())
+    # Take the list between compactions. A slow client must never hold the metrics
+    # lock while the ZIP streams, so resolve each mask again in _archive_members.
+    has_prepass = (run_dir / structure_metrics.PREPASS_FILE).is_file()
+    with structure_metrics.metrics_lock(run_dir) if has_prepass else nullcontext():
+        files = sorted(p for p in run_dir.rglob("*") if p.is_file()
+                       and not (p.name.startswith("structure_mask_") and p.name.endswith(".tmp.npz"))
+                       and p.name != structure_metrics.METRICS_FILE + ".tmp")
     if not files:
         flash("This run has no files to archive yet.")
         return redirect(url_for("run_detail", study=study, run_id=run_id))
@@ -2132,11 +2179,11 @@ def download_full_run(study, run_id):
     def generate():
         stream = _ZipStream()
         with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
-            for path in files:
+            for path, blocks in _archive_members(files):
                 # Nest everything under a `<run_id>/` folder so the archive unpacks tidily.
                 arcname = f"{run_id}/{path.relative_to(run_dir).as_posix()}"
                 with zf.open(arcname, "w") as dest:
-                    for block in _served_bytes(path):
+                    for block in blocks:
                         dest.write(block)
                         if chunk := stream.drain():
                             yield chunk
