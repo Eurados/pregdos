@@ -1,0 +1,105 @@
+"""The field memory estimate and the thread count it allows (#81, #175)."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from pregdos import field_memory
+from pregdos.field_memory import GIB, MIB
+
+
+@pytest.mark.parametrize("reports, expected", [
+    (set(), 8),                                        # TOPAS reports the sum by default
+    ({"Sum"}, 8),
+    ({"Sum", "Standard_Deviation"}, 24),               # first and second moment, and a count
+    ({"Mean"}, 24),
+    ({"Count_In_Bin"}, 8),
+    ({"Sum", "Min", "Max"}, 24),
+])
+def test_bytes_per_bin_follow_what_tsvbinnedscorer_allocates(reports, expected):
+    assert field_memory._bytes_per_bin(reports) == expected
+
+
+FIELD = """\
+s:Ge/Patient/CloneRTDoseGridFrom     = "../dicom/RD.dcm"
+s:Sc/Dose/Quantity                   = "DoseToWater"
+s:Sc/Dose/Component                  = "Patient/RTDoseGrid"
+s:Sc/LETd/Quantity                   = "ProtonLET"
+s:Sc/LETd/Component                  = "Patient/RTDoseGrid"
+s:Sc/DoseGamma_CTV/Quantity          = "EnergyDeposit"
+s:Sc/DoseGamma_CTV/Component         = "Patient"
+i:Sc/DoseGamma_CTV/XBins             = 1
+i:Sc/DoseGamma_CTV/YBins             = 1
+i:Sc/DoseGamma_CTV/ZBins             = 1
+sv:Sc/DoseGamma_CTV/Report           = 2 "Sum" "Standard_Deviation"
+s:Sc/DoseNeutron_Grid/Quantity       = "DoseToMedium"
+s:Sc/DoseNeutron_Grid/Component      = "ScoringGrid"
+i:Ge/ScoringGrid/XBins               = 10
+i:Ge/ScoringGrid/YBins               = 20
+i:Ge/ScoringGrid/ZBins               = 30
+sv:Sc/DoseNeutron_Grid/Report        = 2 "Sum" "Standard_Deviation"
+s:Sc/Mask/Quantity                   = "StepCount"
+s:Sc/Mask/Component                  = "Patient"
+s:Sc/Off/Quantity                    = "DoseToWater"
+s:Sc/Off/Component                   = "Patient"
+b:Sc/Off/Active                      = "False"
+s:Sc/Off/Component2 = "not a scorer parameter that matters"
+"""
+
+
+def test_each_scorer_gets_its_grid_and_its_bytes_per_bin():
+    found = {s.name: (s.bins, s.bytes_per_bin) for s in field_memory.scorers(FIELD, 1000, 500)}
+
+    assert found == {
+        "Dose": (500, 8),                 # the RTDOSE grid, sum only
+        "LETd": (500, 16),                # and the LET's denominator sub-scorer
+        "DoseGamma_CTV": (1, 24),         # one bin restricted to a structure
+        "DoseNeutron_Grid": (6000, 24),   # the box's own binning, with SD
+        "Mask": (1000, 8),                # the whole CT
+    }
+
+
+def test_threads_are_lowered_to_the_most_that_fit_and_never_below_one():
+    memory = field_memory.FieldMemory(fixed=4 * GIB, scorers=GIB)
+
+    assert memory.at(3) > memory.at(2) > memory.at(1)
+    assert memory.threads_within(memory.at(16), 16) == 16
+    assert memory.threads_within(memory.at(5), 16) == 5
+    assert memory.threads_within(memory.at(5) + GIB // 2, 16) == 5
+    assert memory.threads_within(GIB, 16) == 1          # nothing fits: one thread, not zero
+    assert memory.threads_within(100 * GIB, 4) == 4     # never more than asked for
+
+
+def test_the_fixed_part_grows_with_the_ct_and_its_materials():
+    small = field_memory.fixed_bytes(46_000_000, 2)
+    assert field_memory.fixed_bytes(172_000_000, 2) > small
+    assert field_memory.fixed_bytes(46_000_000, 2800) - small == 2798 * field_memory.BYTES_PER_MATERIAL
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("16G", 16 * GIB),
+    ("16000", 16000 * MIB),               # sbatch --mem: megabytes without a suffix
+    ("512M", 512 * MIB),
+    ("1.5T", int(1.5 * (1 << 40))),
+    ("64gb", 64 * GIB),
+    ("", None),
+    ("lots", None),
+])
+def test_slurm_memory_is_read_as_sbatch_reads_it(value, expected):
+    assert field_memory.parse_slurm_memory(value) == expected
+
+
+def test_materials_are_the_distinct_ct_numbers_clamped_to_the_table():
+    """As TsImagingToMaterialSchneider makes them: one per value met, out-of-range values
+    folded onto the table's ends."""
+    slices = [np.array([[-1000.0, 0.2], [0.0, 40.0]]), np.array([[-3000.0, 5000.0], [40.0, 3000.0]])]
+    series = SimpleNamespace(hu_slices=lambda: iter(slices))
+
+    # Table from -1000 up to, not including, 3000: -3000 joins -1000, 5000 and 3000 join 2999.
+    assert field_memory.ct_materials(series, -1000, 3000) == 4      # -1000, 0, 40, 2999
+
+
+def test_free_memory_is_unknown_off_linux(monkeypatch):
+    monkeypatch.setattr(field_memory.sys, "platform", "darwin")
+    assert field_memory.available_memory() is None

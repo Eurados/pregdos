@@ -1283,6 +1283,18 @@ def test_run_detail_shows_scaled_scorer_results(client, tmp_path):
     assert "spotWeight × fractions" not in body
 
 
+def test_run_detail_says_when_a_field_got_fewer_threads(client, tmp_path):
+    """The note from the memory estimate stays on the run page, not only in a flash (#175)."""
+    run_id, run_dir = _completed_run(tmp_path)
+    meta = json.loads((run_dir / "run.json").read_text())
+    meta["notes"] = ["topas_field01.txt runs on 3 threads instead of 12, to fit the memory"]
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    body = client.get(f"/studies/alpha/{run_id}").data.decode()
+
+    assert "runs on 3 threads instead of 12, to fit the memory" in body
+
+
 def test_run_detail_scales_results_to_planned_fraction_count(client, tmp_path):
     run_id, _ = _completed_run(tmp_path)
     dicom_factory.write(tmp_path / "alpha" / studies.DICOM_SUBDIR / "RN.dcm", "RTPLAN", fractions=5)
