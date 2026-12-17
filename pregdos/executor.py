@@ -201,11 +201,39 @@ def field_command(topas_file: str) -> str:
 
     ``echo $?`` captures the exit status of TOPAS itself (the redirections do not change
     it), so the sentinel distinguishes a clean finish from a crash.
+
+    The mask pre-pass is one TOPAS run per structure (#175), see :func:`_prepass_command`.
     """
     q = shlex.quote
+    if Path(topas_file).name == structure_metrics.MASK_PREPASS_FILE:
+        return _prepass_command(topas_file)
     return (
         f"{q(topas_bin())} {q(topas_file)} > {q(log_name(topas_file))} 2>&1; "
         f"echo $? > {q(exit_code_name(topas_file))}"
+    )
+
+
+def _prepass_command(topas_file: str) -> str:
+    """Run the pre-pass's per-structure inputs one after another, as one job.
+
+    One log and one exit code for the whole pre-pass, as before: each part's output is
+    appended under a header line, and the first part that fails ends the job with its exit
+    code -- the remaining masks would fail the same way, and metrics need all of them.  The
+    parts are found by glob when the job runs, so a rerun runs what is on disk.  A run made
+    before #175 has no parts, and runs its single pre-pass input as it always did.
+    """
+    q = shlex.quote
+    topas, log = q(topas_bin()), q(log_name(topas_file))
+    parts = f"{structure_metrics.PREPASS_PART_PREFIX}[0-9]*.txt"
+    return (
+        f": > {log}; rc=0; n=0; "
+        f"for part in {parts}; do "
+        f'[ -e "$part" ] || continue; n=$((n + 1)); '
+        f'echo "=== PregDos pre-pass: $part ===" >> {log}; '
+        f'{topas} "$part" >> {log} 2>&1 || {{ rc=$?; break; }}; '
+        f"done; "
+        f"if [ $n -eq 0 ]; then {topas} {q(topas_file)} >> {log} 2>&1; rc=$?; fi; "
+        f"echo $rc > {q(exit_code_name(topas_file))}"
     )
 
 
@@ -703,8 +731,13 @@ def field_status(run_dir: str | os.PathLike, topas_file: str) -> str:
 _SIGNAL_HINTS = {
     sig: hint
     for name, hint in (
-        ("SIGKILL", "the machine most likely ran out of memory"),
-        ("SIGSEGV", "usually out of memory too, when the kernel cannot back an allocation"),
+        ("SIGKILL", "out of memory, most likely: the machine's, or the job's own limit "
+                    "(on SLURM, [scheduler] memory)"),
+        # Not asserted to be memory: a corrupted TOPAS/Geant4 build segfaults the same way, and
+        # a user told "out of memory" goes looking in the wrong place (#175).
+        ("SIGSEGV", "a crash inside TOPAS/Geant4: running out of memory is one cause, a broken "
+                    "TOPAS or Geant4 installation another; the end of the log and the kernel "
+                    "log (dmesg) tell them apart"),
     )
     if (sig := getattr(signal, name, None)) is not None
 }

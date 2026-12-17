@@ -1135,10 +1135,14 @@ def test_convert_creates_structure_mask_prepass_from_generated_topas(client, tmp
     text = (run_dir / "structure_mask_prepass.txt").read_text()
 
     assert "includeFile" not in text
-    assert text.count("# BEGIN INCLUDE_INLINE: ../material.txt sha256=") == 1
+    # One vacuum material, not the run's table: the masks are geometry (#175).
+    assert "INCLUDE_INLINE" not in text
+    assert "uv:Ge/Patient/SchneiderDensityOffset = 1 1e-25" in text
     assert 's:Ge/Patient/DicomDirectory          = "../dicom"' in text
-    assert 'b:Sc/PregDosMask_CTV/SetBinToMinusOneIfNotInRTStructure = "True"' in text
-    assert 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"' in text
+    part = (run_dir / "structure_mask_prepass_01.txt").read_text()
+    assert "includeFile = structure_mask_prepass.txt" in part
+    assert 'b:Sc/PregDosMask_CTV/SetBinToMinusOneIfNotInRTStructure = "True"' in part
+    assert 'sv:Sc/PregDosMask_CTV/OnlyIncludeIfInRTStructure = 1 "CTV"' in part
     assert b"structure_mask_prepass.txt" in resp.data
 
 
@@ -1157,7 +1161,8 @@ def test_rerun_creates_a_new_run_dir_and_cannot_inherit_stale_files(client, tmp_
     runs = studies.list_runs(tmp_path, "mystudy")
     assert len(runs) == 2
     second_dir = studies.run_path(tmp_path, "mystudy", runs[0])
-    assert sorted(p.name for p in second_dir.glob("*.txt")) == ["structure_mask_prepass.txt", "topas_field01.txt"]
+    assert sorted(p.name for p in second_dir.glob("*.txt")) == [
+        "structure_mask_prepass.txt", "structure_mask_prepass_01.txt", "topas_field01.txt"]
     assert b"topas_field99.txt" not in resp.data
 
 
