@@ -1283,28 +1283,6 @@ def test_run_detail_shows_scaled_scorer_results(client, tmp_path):
     assert "spotWeight × fractions" not in body
 
 
-@pytest.mark.parametrize("backend, partition, shown", [
-    ("slurm", "clinical", "SLURM, partition clinical"),
-    ("slurm", "", "SLURM, default partition"),
-    ("slurm", None, "SLURM"),               # submitted before the partition was recorded
-    ("local", None, "local"),
-])
-def test_the_run_page_says_where_the_run_executed_as_the_reports_do(client, tmp_path, backend, partition, shown):
-    """#172: the page and its live updates, worded as the reports' "Executed on"."""
-    run_id, run_dir = _completed_run(tmp_path)
-    meta = json.loads((run_dir / "run.json").read_text())
-    meta["backend"] = backend
-    if partition is not None:
-        meta["partition"] = partition
-    (run_dir / "run.json").write_text(json.dumps(meta))
-
-    page = client.get(f"/studies/alpha/{run_id}").data.decode()
-    fragment = client.get(f"/studies/alpha/{run_id}/progress").get_json()["html"]
-
-    for html in (page, fragment):
-        assert f"<strong>Backend:</strong> {shown}\n" in html
-
-
 def test_run_detail_scales_results_to_planned_fraction_count(client, tmp_path):
     run_id, _ = _completed_run(tmp_path)
     dicom_factory.write(tmp_path / "alpha" / studies.DICOM_SUBDIR / "RN.dcm", "RTPLAN", fractions=5)
@@ -3646,3 +3624,25 @@ def test_a_down_default_is_not_offered_and_a_rerun_to_it_is_refused(client, tmp_
     assert "Cannot rerun: SLURM&#39;s default partition &#39;clinical&#39; is down" in resp.data.decode()
     submit.assert_not_called()
     assert (run_dir / "topas_field01.exit_code").exists()
+
+
+@pytest.mark.parametrize("backend, partition, shown", [
+    ("slurm", "clinical", "SLURM, partition clinical"),
+    ("slurm", "", "SLURM, default partition"),
+    ("slurm", None, "SLURM"),               # submitted before the partition was recorded
+    ("local", None, "local"),
+])
+def test_the_run_page_says_where_the_run_executed_as_the_reports_do(client, tmp_path, backend, partition, shown):
+    """#172: the page and its live updates, worded as the reports' "Executed on"."""
+    run_id, run_dir = _completed_run(tmp_path)
+    meta = json.loads((run_dir / "run.json").read_text())
+    meta["backend"] = backend
+    if partition is not None:
+        meta["partition"] = partition
+    (run_dir / "run.json").write_text(json.dumps(meta))
+
+    page = client.get(f"/studies/alpha/{run_id}").data.decode()
+    fragment = client.get(f"/studies/alpha/{run_id}/progress").get_json()["html"]
+
+    for html in (page, fragment):
+        assert f"<strong>Backend:</strong> {shown}\n" in html
