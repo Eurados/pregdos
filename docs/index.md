@@ -25,4 +25,5 @@ combined Docker image, OpenTOPAS and a single-node SLURM controller are bundled 
 
 ## Current Status
 
-PregDos is under active development and is not for clinical use.
+PregDos is under active development and is not for clinical use. Independent external audits of
+PregDos are under way.
