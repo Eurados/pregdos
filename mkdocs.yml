@@ -1,0 +1,49 @@
+site_name: PregDos
+site_description: Fetal and out-of-field dose in proton therapy, recalculated from clinical DICOM with OpenTOPAS.
+site_url: https://eurados.github.io/pregdos/
+repo_url: https://github.com/Eurados/pregdos
+repo_name: Eurados/pregdos
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+
+nav:
+  - Home: index.md
+  - User guide:
+      - Installation: installation.md
+      - Web GUI usage: usage_webgui.md
+      - Study layout: study_layout.md
+  - Methods:
+      - Scorer normalization: normalization.md
+  - Administration:
+      - SLURM notes: slurm_notes.md

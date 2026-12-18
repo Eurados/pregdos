@@ -297,7 +297,7 @@ allow_insecure_http = true
 
 Then create an account — the server also refuses to start with `method = "file"` and no
 accounts in the password file. Set `password_file` explicitly first; see
-[Creating accounts](#creating-accounts-method--file) below for why that matters.
+[Creating accounts](#creating-accounts-file-method) below for why that matters.
 
 ```bash
 sudo -u pregdos pregdos-passwd add nbassler
@@ -358,7 +358,7 @@ Tell users which password on the form itself, with `login_hint`:
 login_hint = "Brug dit Samba-kodeord — det samme som til fildrevene, ikke din PC-adgangskode."
 ```
 
-#### Creating accounts (`method = "file"`)
+#### Creating accounts (file method)
 
 `method = "file"` keeps accounts in a file PregDos owns, holding scrypt hashes.
 
@@ -799,5 +799,5 @@ Run the locally built image:
 docker run --rm -it --hostname localhost -p 5000:5000 pregdos
 ```
 
-See [`docker/pregdos/README.md`](../docker/pregdos/README.md) for lower-level Docker build
+See [`docker/pregdos/README.md`](https://github.com/Eurados/pregdos/blob/main/docker/pregdos/README.md) for lower-level Docker build
 details.

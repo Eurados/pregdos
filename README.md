@@ -38,6 +38,16 @@ PregDos reports physical dose/equivalent dose per RT structure, using the native
 grid and a TOPAS mask pre-pass. The details live in
 [docs/normalization.md](docs/normalization.md).
 
+## Documentation
+
+The user and administrator documentation lives in [docs/](docs/index.md) and is published at
+<https://eurados.github.io/pregdos/>. To build it locally with [Zensical](https://zensical.org):
+
+```bash
+pip install ".[docs]"
+zensical serve -f mkdocs.yml    # or: zensical build --strict -f mkdocs.yml
+```
+
 ## Running the webserver locally (development)
 
 Requires Python 3.11 or newer on Linux/macOS (Windows: WSL2 or Docker).
