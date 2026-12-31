@@ -42,7 +42,7 @@ dev = [
 docs = [
     # Pinned: Zensical is in beta (0.1.x) and moves weekly.  Dependabot raises each bump as
     # its own PR, and the Docs workflow's strict build judges it.
-    "zensical==0.1.7",
+    "zensical==0.1.8",
 ]
 
 [project.scripts]
